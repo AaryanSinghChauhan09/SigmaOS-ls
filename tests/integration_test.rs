@@ -104,10 +104,12 @@ fn dir_mode_is_columns_with_escape() {
     // Arrange
     let dir = fixture("dirmode");
     let path = dir.to_str().unwrap().to_string();
-    let mut opts = LsOptions::default();
-    opts.mode = LsMode::Dir;
-    opts.quote = sigmaos_ls::QuoteStyle::Escape;
-    opts.format = sigmaos_ls::Format::Vertical;
+    let opts = LsOptions {
+        mode: LsMode::Dir,
+        quote: sigmaos_ls::QuoteStyle::Escape,
+        format: sigmaos_ls::Format::Vertical,
+        ..Default::default()
+    };
     let files = vec![path];
 
     // Act
