@@ -63,6 +63,9 @@ pub enum QuoteStyle {
     ShellEscapeAlways,
     /// --quoting-style=locale / clocale: '...' C-style.
     Locale,
+    /// --quoting-style=clocale (distinct argmatch value; same rendering
+    /// as Locale under a UTF-8 locale).
+    Clocale,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +88,9 @@ pub enum Indicator {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Deref {
+    /// No -H/-L/--dereference*: resolved after parsing (GNU
+    /// DEREF_UNDEFINED → NEVER for -d/-F/-l else ARGS_TO_DIR).
+    Unspecified,
     Never,
     /// -L
     Always,
@@ -116,7 +122,10 @@ pub struct LsOptions {
     pub inode: bool,
     pub blocks: bool,
     pub human: bool,
+    /// Resolved qmark_funny_chars (hide_control_chars_opt or tty default).
     pub hide_control: bool,
+    /// hide_control_chars_opt: -1 unset, 0 show, 1 hide (-q/--zero).
+    pub hide_control_opt: i32,
     pub classify: Indicator,
     pub quote: QuoteStyle,
     /// True when quoting was explicitly selected by a flag/option.
@@ -131,8 +140,13 @@ pub struct LsOptions {
     pub width: i64,
     pub tabsize: i64,
     pub color: ColorMode,
+    /// print_hyperlink (--hyperlink[=WHEN], resolved at parse time).
+    pub hyperlink: bool,
     pub time_field: TimeField,
     pub time_style: String,
+    /// Resolved (non-recent, recent) strftime pair for --time-style=+FMT
+    /// (GNU long_time_format[2]); None keeps the named-style path.
+    pub time_fmts: Option<(String, String)>,
     pub group_dirs_first: bool,
     pub dereference: Deref,
     pub context: bool,
@@ -176,6 +190,7 @@ impl Default for LsOptions {
             blocks: false,
             human: false,
             hide_control: false,
+            hide_control_opt: -1,
             classify: Indicator::None,
             quote: QuoteStyle::Literal,
             quote_set: false,
@@ -189,10 +204,12 @@ impl Default for LsOptions {
             width: -1,
             tabsize: -1,
             color: ColorMode::Auto,
+            hyperlink: false,
             time_field: TimeField::Modify,
             time_style: String::new(),
+            time_fmts: None,
             group_dirs_first: false,
-            dereference: Deref::Never,
+            dereference: Deref::Unspecified,
             context: false,
             eol_nul: false,
             dired: false,
@@ -541,7 +558,7 @@ fn escape_name(name: &str, quote_space: bool, extra: &[u8]) -> String {
             i += 1;
             continue;
         }
-        if extra.contains(&b) {
+        if extra.contains(&b) || b == b'\\' {
             out.push('\\');
             out.push(b as char);
             i += 1;
@@ -575,14 +592,30 @@ fn escape_name(name: &str, quote_space: bool, extra: &[u8]) -> String {
 
 /// c-quote preserving printable UTF-8 multibyte.
 fn c_quote_name_u(name: &str) -> String {
-    let mut out = String::from("\"");
+    c_quote_char(name, '"')
+}
+
+/// C-style quoting with an arbitrary quote delimiter.  The delimiter
+/// char itself is backslash-escaped; the alternate quote stays raw.
+fn c_quote_char(name: &str, quote: char) -> String {
+    let mut out = String::new();
+    out.push(quote);
     let bytes = name.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         match b {
-            b'"' => {
-                out.push_str("\\\"");
+            b'"' if quote == '\'' => {
+                out.push('"');
+                i += 1;
+            }
+            b'\'' if quote == '"' => {
+                out.push('\'');
+                i += 1;
+            }
+            _ if b == quote as u8 => {
+                out.push('\\');
+                out.push(quote);
                 i += 1;
             }
             b'\\' => {
@@ -610,7 +643,7 @@ fn c_quote_name_u(name: &str) -> String {
             }
         }
     }
-    out.push('"');
+    out.push(quote);
     out
 }
 
@@ -626,7 +659,7 @@ fn shell_needs_quote(name: &str) -> bool {
     for c in name.chars() {
         match c {
             'a'..='z' | 'A'..='Z' | '0'..='9' => {}
-            '_' | '-' | '.' | '/' | ':' | ',' | '@' | '%' | '+' | '{' | '}' | '=' => {}
+            '_' | '-' | '.' | '/' | ':' | ',' | '@' | '%' | '+' | '{' | '}' | '#' | '~' => {}
             c if (c as u32) >= 0x80 && !c.is_control() => {}
             _ => return true,
         }
@@ -672,7 +705,7 @@ fn shell_quote_name(name: &str, always: bool, escape_ctrl: bool) -> String {
     // choose "..." when name contains ' but not "
     let has_squote = name.contains('\'');
     let has_dquote = name.contains('"');
-    if has_squote && !has_dquote {
+    if has_squote && !has_dquote && !name.contains('\\') {
         // double-quote style
         let mut out = String::from("\"");
         for c in name.chars() {
@@ -691,52 +724,84 @@ fn shell_quote_name(name: &str, always: bool, escape_ctrl: bool) -> String {
         out.push('"');
         return out;
     }
-    // '...' with $'..' segments for control chars; ' → '\'' mixing
-    let mut out = String::new();
-    let mut literal = String::new();
+    // '...' quoting: literal runs joined by the '\'' idiom; control
+    // chars (shell-escape only) become $'..' ANSI-C segments.
+    enum Seg {
+        Lit(String),
+        Ansi(String),
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut lit = String::new();
     let mut ansi = String::new();
     let mut in_ansi = false;
-    let flush_lit = |out: &mut String, lit: &mut String| {
+    let flush_lit = |segs: &mut Vec<Seg>, lit: &mut String| {
         if !lit.is_empty() {
-            out.push('\'');
-            out.push_str(lit);
-            out.push('\'');
-            lit.clear();
+            segs.push(Seg::Lit(std::mem::take(lit)));
         }
     };
-    let flush_ansi = |out: &mut String, ansi: &mut String| {
+    let flush_ansi = |segs: &mut Vec<Seg>, ansi: &mut String| {
         if !ansi.is_empty() {
-            out.push_str(&ansi_c_segment(
-                &ansi.chars().map(|c| (c, true)).collect::<Vec<_>>(),
-            ));
-            ansi.clear();
+            segs.push(Seg::Ansi(std::mem::take(ansi)));
         }
     };
     for c in name.chars() {
         let ctrl = (c.is_control() || (c as u32) == 0x7f) && escape_ctrl;
         if ctrl {
-            flush_lit(&mut out, &mut literal);
+            flush_lit(&mut segs, &mut lit);
+            flush_ansi(&mut segs, &mut ansi);
             in_ansi = true;
             ansi.push(c);
         } else if in_ansi {
-            flush_ansi(&mut out, &mut ansi);
+            flush_ansi(&mut segs, &mut ansi);
             in_ansi = false;
             if c == '\'' {
-                out.push_str("'\\''");
+                flush_lit(&mut segs, &mut lit);
+                segs.push(Seg::Lit(String::new()));
             } else {
-                literal.push(c);
+                lit.push(c);
             }
         } else if c == '\'' {
-            flush_lit(&mut out, &mut literal);
-            out.push_str("'\\''");
+            flush_lit(&mut segs, &mut lit);
+            segs.push(Seg::Lit(String::new()));
         } else {
-            literal.push(c);
+            lit.push(c);
         }
     }
-    if in_ansi {
-        flush_ansi(&mut out, &mut ansi);
-    } else {
-        flush_lit(&mut out, &mut literal);
+    flush_lit(&mut segs, &mut lit);
+    flush_ansi(&mut segs, &mut ansi);
+    // Render: consecutive Lit segs (empty ones mark embedded-quote
+    // boundaries) join via the '\'' idiom inside one '...' span;
+    // Ansi segs render as $'..' between quoted spans.
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < segs.len() {
+        match &segs[i] {
+            Seg::Ansi(_) => {
+                if let Seg::Ansi(a) = &segs[i] {
+                    let chars: Vec<(char, bool)> = a.chars().map(|c| (c, true)).collect();
+                    out.push_str(&ansi_c_segment(&chars));
+                }
+                i += 1;
+            }
+            Seg::Lit(_) => {
+                // atoms: text runs and '\'' quote-escape joiners
+                out.push('\'');
+                while i < segs.len() {
+                    match &segs[i] {
+                        Seg::Lit(s) => {
+                            if s.is_empty() {
+                                out.push_str("'\\''");
+                            } else {
+                                out.push_str(s);
+                            }
+                            i += 1;
+                        }
+                        _ => break,
+                    }
+                }
+                out.push('\'');
+            }
+        }
     }
     if out.is_empty() {
         out.push_str("''");
@@ -745,6 +810,12 @@ fn shell_quote_name(name: &str, always: bool, escape_ctrl: bool) -> String {
 }
 
 /// Quote a name per resolved style. Returns (display_string, display_width).
+/// Display width of a (possibly control-char-containing) name:
+/// wcwidth semantics — control chars are zero-width.
+fn disp_width(s: &str) -> usize {
+    s.chars().map(|c| if c.is_control() { 0 } else { 1 }).sum()
+}
+
 fn quote_name(
     name: &str,
     style: QuoteStyle,
@@ -761,8 +832,7 @@ fn quote_name(
                 let w = s.chars().count();
                 (s, w)
             } else {
-                let w = name.chars().count();
-                (name.to_string(), w)
+                (name.to_string(), disp_width(name))
             }
         }
         QuoteStyle::Escape => {
@@ -775,24 +845,63 @@ fn quote_name(
             let w = s.chars().count();
             (s, w)
         }
-        QuoteStyle::Locale => {
-            let inner = c_quote_name_u(name);
-            let inner = &inner[1..inner.len() - 1];
+        QuoteStyle::Locale | QuoteStyle::Clocale => {
+            if !locale_is_utf8() {
+                // C/POSIX locale: locale -> '...', clocale -> "..."
+                let s = if style == QuoteStyle::Locale {
+                    c_quote_char(name, '\'')
+                } else {
+                    c_quote_name_u(name)
+                };
+                let w = s.chars().count();
+                return (s, w);
+            }
+            // UTF-8: gettext-style \u2018/\u2019 quotes; " stays raw,
+            // backslash and controls C-escaped (like c_quote inner but
+            // without escaping the double quote).
+            let mut inner = String::new();
+            let bytes = name.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'"' {
+                    inner.push('"');
+                    i += 1;
+                } else if b == b'\\' {
+                    inner.push_str("\\\\");
+                    i += 1;
+                } else if (0x20..=0x7e).contains(&b) {
+                    inner.push(b as char);
+                    i += 1;
+                } else if b >= 0x80 {
+                    let s = &name[i..];
+                    let c = s.chars().next().unwrap();
+                    if !c.is_control() {
+                        inner.push(c);
+                        i += c.len_utf8();
+                    } else {
+                        escape_byte(&mut inner, b);
+                        i += 1;
+                    }
+                } else {
+                    escape_byte(&mut inner, b);
+                    i += 1;
+                }
+            }
             let s = format!("\u{2018}{inner}\u{2019}");
             let w = s.chars().count();
             (s, w)
         }
         QuoteStyle::CMaybe => {
-            let needs = name
-                .chars()
-                .any(|c| c.is_control() || c == '"' || c == '\\');
+            // c-maybe elides quotes unless the name contains a double
+            // quote or a nonprintable char; ' and \ stay literal.
+            let needs = name.chars().any(|c| c.is_control() || c == '"');
             if needs {
                 let s = c_quote_name_u(name);
                 let w = s.chars().count();
                 (s, w)
             } else {
-                let w = name.chars().count();
-                (name.to_string(), w)
+                (name.to_string(), disp_width(name))
             }
         }
         QuoteStyle::ShellEscape
@@ -1127,53 +1236,74 @@ fn adjust_value(ceiling: bool, value: f64) -> f64 {
 
 // ---------------------------------------------------------------- collation
 
-fn base_letter(c: char) -> Option<char> {
-    c.to_lowercase().next()
-}
-
-fn l1_weight(c: char) -> Option<u32> {
-    // glibc en_IN L1: digits < letters; most punctuation ignored
-    if c.is_ascii_digit() {
-        Some(c as u32)
-    } else if c.is_ascii_alphabetic() {
-        Some(base_letter(c).unwrap() as u32)
-    } else {
-        None
+/// Primary collation key (glibc en_IN approximation): '$' sorts first,
+/// then digits, then case-folded letters; every other character is
+/// ignored at this level (which is why "." and ".." sort before all
+/// names under -a).
+fn collate_l1(c: char) -> Option<(u8, u32)> {
+    match c {
+        '$' => Some((0, 0)),
+        '0'..='9' => Some((1, c as u32)),
+        'a'..='z' => Some((2, c as u32)),
+        'A'..='Z' => Some((2, (c as u32) + 32)),
+        _ => None,
     }
 }
 
-fn l2_weight(c: char) -> i64 {
-    // secondary: punctuation negative by ascii, uppercase positive
-    if c.is_ascii_uppercase() {
-        1000 + c as i64
-    } else if c.is_ascii_lowercase() || c.is_ascii_digit() {
-        c as i64
-    } else {
-        -(c as i64) - 1
+/// Secondary key, emitted for every character: punctuation and other
+/// L1-ignored characters sort first (by code point), then digits,
+/// '$' and lowercase letters, then uppercase — matching observed
+/// glibc en_IN order ("a!b" < "ab" < "ab!" < "aB", "aab" < "aAb").
+fn collate_l2(c: char) -> (u8, u32) {
+    match c {
+        'A'..='Z' => (2, 0),
+        'a'..='z' | '0'..='9' | '$' => (1, 0),
+        _ => (0, c as u32),
     }
 }
 
-fn collate(name: &str) -> (Vec<u32>, Vec<i64>) {
-    let mut l1 = Vec::new();
-    let mut l2 = Vec::new();
-    for c in name.chars() {
-        if let Some(w) = l1_weight(c) {
-            l1.push(w);
-            l2.push(l2_weight(c));
-        } else {
-            // ignored at L1 but contributes to L2
-            l2.push(-(c as i64) - 1);
+/// Locale collation mode, resolved once from the environment with
+/// LC_ALL > LC_COLLATE > LANG precedence (glibc setlocale order).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CollateMode {
+    /// C/POSIX locale: plain byte order (strcmp).
+    C,
+    /// UTF-8 locale: approximation of glibc multi-level collation.
+    Utf8,
+}
+
+fn collate_mode() -> CollateMode {
+    use std::sync::OnceLock;
+    static M: OnceLock<CollateMode> = OnceLock::new();
+    *M.get_or_init(|| {
+        for var in ["LC_ALL", "LC_COLLATE", "LANG"] {
+            if let Ok(v) = std::env::var(var) {
+                let v = v.trim();
+                if v.is_empty() || v == "C" || v == "POSIX" {
+                    return CollateMode::C;
+                }
+                // first non-empty wins; C/POSIX handled above
+                return CollateMode::Utf8;
+            }
         }
-    }
-    (l1, l2)
+        CollateMode::C
+    })
 }
 
-/// en_IN strcoll approximation: L1 alnum weights, L2 per-char, then bytes.
+/// en_IN strcoll approximation: primary class weights, then case,
+/// then raw bytes.
 pub fn name_cmp(a: &str, b: &str) -> std::cmp::Ordering {
-    let (a1, a2) = collate(a);
-    let (b1, b2) = collate(b);
-    a1.cmp(&b1)
-        .then_with(|| a2.cmp(&b2))
+    if collate_mode() == CollateMode::C {
+        return a.as_bytes().cmp(b.as_bytes());
+    }
+    let pa: Vec<(u8, u32)> = a.chars().filter_map(collate_l1).collect();
+    let pb: Vec<(u8, u32)> = b.chars().filter_map(collate_l1).collect();
+    pa.cmp(&pb)
+        .then_with(|| {
+            let la: Vec<(u8, u32)> = a.chars().map(collate_l2).collect();
+            let lb: Vec<(u8, u32)> = b.chars().map(collate_l2).collect();
+            la.cmp(&lb)
+        })
         .then_with(|| a.as_bytes().cmp(b.as_bytes()))
 }
 
@@ -1682,6 +1812,111 @@ fn paint(code: Option<&str>, text: &str, ctx: &Ctx) -> String {
     }
 }
 
+// ---------------------------------------------------------------- hyperlinks
+
+/// uname nodename for file:// URIs (cached).
+fn hostname() -> &'static str {
+    use std::sync::OnceLock;
+    static H: OnceLock<String> = OnceLock::new();
+    H.get_or_init(|| {
+        let mut b = [0u8; 256];
+        // uname(2) via libc-free path: read /proc/sys/kernel/hostname
+        if let Ok(s) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            let s = s.trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let _ = &mut b;
+        "localhost".to_string()
+    })
+}
+
+/// Percent-encode a path for a file:// URI: keep unreserved chars and '/'.
+fn uri_encode(path: &str) -> String {
+    let mut out = String::new();
+    for &b in path.as_bytes() {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02x}"));
+        }
+    }
+    out
+}
+
+/// Lexically normalize a path: resolve "." and ".." components without
+/// touching the filesystem (matches GNU's absolute-name handling for
+/// display purposes).
+fn normalize_path(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Absolute, normalized path for a hyperlink target.
+fn abs_path(p: &Path) -> PathBuf {
+    let a = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    normalize_path(&a)
+}
+
+/// file:// URI for an entry. Symlinks resolve to their target path
+/// (relative targets join the link's parent directory); other entries
+/// use their own path. Broken links still produce a URI.
+fn hyperlink_uri(e: &Entry, target_display: bool) -> String {
+    let raw = if target_display {
+        // arrow-target display: the link target itself
+        match &e.target {
+            Some(t) => {
+                let tp = Path::new(t);
+                if tp.is_absolute() {
+                    tp.to_path_buf()
+                } else {
+                    e.path
+                        .parent()
+                        .map(|d| d.join(tp))
+                        .unwrap_or_else(|| tp.to_path_buf())
+                }
+            }
+            None => e.path.clone(),
+        }
+    } else if e.is_symlink() && e.target.is_some() {
+        // GNU hyperlinks a symlink's name to the resolved target
+        let tp = Path::new(e.target.as_deref().unwrap());
+        if tp.is_absolute() {
+            tp.to_path_buf()
+        } else {
+            e.path
+                .parent()
+                .map(|d| d.join(tp))
+                .unwrap_or_else(|| tp.to_path_buf())
+        }
+    } else {
+        e.path.clone()
+    };
+    let abs = abs_path(&raw);
+    format!(
+        "file://{}{}",
+        hostname(),
+        uri_encode(&abs.to_string_lossy())
+    )
+}
+
 fn colored_name(e: &Entry, opts: &LsOptions, ctx: &Ctx, target: bool) -> String {
     let (text, _) = if target {
         if let Some(t) = &e.target {
@@ -1712,7 +1947,13 @@ fn colored_name(e: &Entry, opts: &LsOptions, ctx: &Ctx, target: bool) -> String 
     } else {
         ctx.colors.code_for(e)
     };
-    let mut out = paint(code.as_deref(), &text, ctx);
+    let wrapped = if opts.hyperlink {
+        let uri = hyperlink_uri(e, target);
+        format!("\x1b]8;;{uri}\x07{text}\x1b]8;;\x07")
+    } else {
+        text
+    };
+    let mut out = paint(code.as_deref(), &wrapped, ctx);
     if !target {
         let c = ind_char(e, opts);
         if c != '\0' {
@@ -1752,12 +1993,15 @@ fn date_field(e: &Entry, opts: &LsOptions, ctx: &Ctx) -> String {
         opts.time_style.clone()
     };
     let style = style.strip_prefix("posix-").unwrap_or(&style);
-    if let Some(fmt) = style.strip_prefix('+') {
-        return strftime(fmt, dt);
-    }
     // recent vs old split applies to locale and iso styles
     const SIX_MONTHS: i64 = 15_778_476; // 31556952/2
     let recent = sec <= ctx.now.0 && ctx.now.0 - sec < SIX_MONTHS;
+    if let Some((old, new)) = &opts.time_fmts {
+        return strftime(if recent { new } else { old }, dt);
+    }
+    if let Some(fmt) = style.strip_prefix('+') {
+        return strftime(fmt, dt);
+    }
     match style {
         "full-iso" => return dt.format("%Y-%m-%d %H:%M:%S%.9f %z").to_string(),
         "long-iso" => return dt.format("%Y-%m-%d %H:%M").to_string(),
@@ -2063,20 +2307,32 @@ fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> (String, (us
         let extra: &[u8] = &[];
         let (t, _) = quote_name(&e.name, opts.quote, opts.hide_control, extra);
         let quoted_len = t.len();
-        let painted = if ctx.color_on {
-            let code = ctx.colors.code_for(e);
-            paint(code.as_deref(), &t, ctx)
+        let close_len = if opts.hyperlink {
+            "\x1b]8;;\x07".len()
+        } else {
+            0
+        };
+        let linked = if opts.hyperlink {
+            let uri = hyperlink_uri(e, false);
+            format!("\x1b]8;;{uri}\x07{t}\x1b]8;;\x07")
         } else {
             t
         };
+        let painted = if ctx.color_on {
+            let code = ctx.colors.code_for(e);
+            paint(code.as_deref(), &linked, ctx)
+        } else {
+            linked
+        };
         // GNU records the quoted-name span only: color escapes wrap around
-        // it, so locate `t` inside the painted text.
-        let suffix = if painted.len() > quoted_len && painted.ends_with("\x1b[0m") {
+        // it, so locate `t` inside the painted text.  With --hyperlink the
+        // OSC-8 close sequence also trails the name.
+        let suffix = if painted.len() > quoted_len + close_len && painted.ends_with("\x1b[0m") {
             4
         } else {
             0
         };
-        let inner = painted.len() - quoted_len - suffix;
+        let inner = painted.len() - quoted_len - suffix - close_len;
         (painted, (name_start + inner, quoted_len))
     };
     s.push_str(&name_only);
@@ -2663,8 +2919,13 @@ impl<'a> Engine<'a> {
                             e.filetype = filetype_of_mode(lx.stx_mode as u32);
                             e.mode = lx.stx_mode as u32;
                         }
-                        let emsg = statx_err(&epath, follow);
-                        self.fail(false, &format!("cannot access '{}': {}", ename, emsg));
+                        // GNU reports the failed dereference only for
+                        // command-line args or in long format; short
+                        // formats silently fall back to the lstat entry.
+                        if self.format == Format::Long {
+                            let emsg = statx_err(&epath, follow);
+                            self.fail(false, &format!("cannot access '{}': {}", ename, emsg));
+                        }
                     }
                     if e.is_symlink() {
                         if let Some(t) = &e.target {
@@ -2741,242 +3002,796 @@ fn errstr(e: &io::Error) -> String {
 
 // ---------------------------------------------------------------- args
 
-fn need_arg(args: &[String], i: &mut usize, opt: &str) -> Result<String, String> {
+/// Result of option parsing. `sentinel` carries the internal
+/// __help__/__version__ markers; `code` is the process exit status
+/// (GNU: argmatch failures exit 1, usage/xstrtol failures exit 2);
+/// `try_help` controls the trailing "Try '<prog> --help'" line.
+#[derive(Debug)]
+pub struct ParseError {
+    pub msg: String,
+    pub try_help: bool,
+    pub code: i32,
+    pub sentinel: Option<&'static str>,
+}
+
+pub type ParseResult<T> = Result<T, ParseError>;
+
+impl std::fmt::Display for ParseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl ParseError {
+    /// getopt/usage-class failure: message + Try line, exit 2.
+    fn usage(msg: String) -> Self {
+        Self {
+            msg,
+            try_help: true,
+            code: 2,
+            sentinel: None,
+        }
+    }
+    /// XARGMATCH failure: message (+Valid args) + Try line, exit 1.
+    fn argmatch(msg: String) -> Self {
+        Self {
+            msg,
+            try_help: true,
+            code: 1,
+            sentinel: None,
+        }
+    }
+    /// error(LS_FAILURE)-class failure: message only, exit 2.
+    fn fatal(msg: String) -> Self {
+        Self {
+            msg,
+            try_help: false,
+            code: 2,
+            sentinel: None,
+        }
+    }
+    fn sentinel(s: &'static str) -> Self {
+        Self {
+            msg: String::new(),
+            try_help: false,
+            code: 0,
+            sentinel: Some(s),
+        }
+    }
+}
+
+fn need_arg(args: &[String], i: &mut usize, opt: &str) -> ParseResult<String> {
     *i += 1;
     if *i < args.len() {
         Ok(args[*i].clone())
     } else {
-        Err(format!("option '{}' requires an argument", opt))
+        Err(ParseError::usage(format!(
+            "option '{}' requires an argument",
+            opt
+        )))
     }
 }
 
-fn need_arg_short(args: &[String], i: &mut usize, c: char) -> Result<String, String> {
+fn need_arg_short(args: &[String], i: &mut usize, c: char) -> ParseResult<String> {
     *i += 1;
     if *i < args.len() {
         Ok(args[*i].clone())
     } else {
-        Err(format!("option requires an argument -- '{}'", c))
+        Err(ParseError::usage(format!(
+            "option requires an argument -- '{}'",
+            c
+        )))
     }
 }
 
-/// gnulib human_options/humblock: parse a --block-size / BLOCK_SIZE spec.
-/// Returns (human_opts, block_size) or None on any parse error.
-fn human_options(spec: &str) -> Option<(u32, u64)> {
-    let mut opts = 0u32;
-    let mut s = spec;
-    if let Some(r) = s.strip_prefix('\'') {
-        opts |= H_GROUP_DIGITS;
-        s = r;
+// ---------------------------------------------------------------- quoting for diagnostics
+
+/// gnulib gettext_quote fallback: the locale style uses U+2018/U+2019
+/// when the locale charset is UTF-8, else ASCII '..'.  We approximate
+/// the mbrtoc32 probe by inspecting the locale env vars.
+fn locale_is_utf8() -> bool {
+    // The locale name's codeset decides: explicit .UTF-8/.utf8 wins;
+    // C/POSIX and known single-byte codesets are non-UTF-8; bare names
+    // like en_IN resolve to the system's UTF-8 locale on modern glibc.
+    for var in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        if let Ok(v) = std::env::var(var) {
+            if v.is_empty() {
+                continue;
+            }
+            let v = v.trim().to_ascii_lowercase();
+            let base = v.split('@').next().unwrap_or("");
+            if base == "c" || base == "posix" {
+                return false;
+            }
+            if let Some(dot) = base.rfind('.') {
+                let cs = &base[dot + 1..];
+                return cs.contains("utf");
+            }
+            return true;
+        }
     }
-    // ARGMATCH {"human-readable", "si"} — unique-prefix matching.
-    const TABLE: [(&str, u32); 2] = [
-        ("human-readable", H_AUTOSCALE | H_SI | H_BASE_1024),
-        ("si", H_AUTOSCALE | H_SI),
-    ];
-    let mut found: Option<usize> = None;
+    false
+}
+
+/// quotearg locale_quoting_style for simple diagnostic args.
+fn quote_locale(s: &str) -> String {
+    if locale_is_utf8() {
+        format!("‘{}’", s)
+    } else {
+        format!("'{}'", s)
+    }
+}
+
+// ---------------------------------------------------------------- argmatch (gnulib)
+
+/// gnulib strtol_error values.
+const L_OK: u32 = 0;
+const L_OVERFLOW: u32 = 1;
+const L_INVALID_SUFFIX_CHAR: u32 = 2;
+const L_INVALID: u32 = 4;
+
+/// gnulib argmatch: exact match wins; otherwise a unique prefix of a
+/// table entry matches, but a prefix shared by entries with different
+/// values is ambiguous (-2).  Returns the entry index or -1/-2.
+fn argmatch_index<V: PartialEq>(arg: &str, table: &[(&str, V)]) -> isize {
+    let arglen = arg.len();
+    let mut matchind: isize = -1;
     let mut ambiguous = false;
-    if !s.is_empty() {
-        for (i, (name, _)) in TABLE.iter().enumerate() {
-            if s == *name {
-                found = Some(i);
-                ambiguous = false;
-                break;
+    for (i, (name, _)) in table.iter().enumerate() {
+        let nb = name.as_bytes();
+        if nb.starts_with(arg.as_bytes()) {
+            if nb.len() == arglen {
+                return i as isize;
             }
-            if name.starts_with(s) {
-                if found.is_some() {
-                    ambiguous = true;
-                } else {
-                    found = Some(i);
-                }
+            if matchind < 0 {
+                matchind = i as isize;
+            } else if table[matchind as usize].1 != table[i].1 {
+                ambiguous = true;
             }
         }
     }
-    let block_size: u64;
-    if let Some(i) = found {
-        if ambiguous {
-            return None;
-        }
-        opts |= TABLE[i].1;
-        block_size = 1;
+    if ambiguous {
+        -2
     } else {
-        let (v, ptr) = xstrtoumax_blocksize(s)?;
-        block_size = v;
-        // humblock flag detection: walk spec while non-digit up to ptr.
-        let bytes = s.as_bytes();
-        let mut j = 0usize;
-        let hit = loop {
-            let c = if j < bytes.len() { bytes[j] } else { 0 };
-            if c.is_ascii_digit() {
-                break false;
-            }
-            if j == ptr {
-                break true;
-            }
-            j += 1;
-        };
-        if hit {
-            opts |= H_SI;
-            let last = bytes[ptr - 1];
-            if last == b'B' {
-                opts |= H_B;
-            }
-            if last != b'B' || (ptr >= 2 && bytes[ptr - 2] == b'i') {
-                opts |= H_BASE_1024;
-            }
-        }
+        matchind
     }
-    if block_size == 0 {
-        return None; // humblock: 0 → LONGINT_INVALID
-    }
-    Some((opts, block_size))
 }
 
-/// gnulib xstrtoumax with valid_suffixes "eEgGkKmMpPtTyYzZ0" (base 0).
-/// Returns (value, ptr byte offset). None on any error.
-fn xstrtoumax_blocksize(s: &str) -> Option<(u64, usize)> {
-    const VALID: &[u8] = b"eEgGkKmMpPtTyYzZ0";
-    let b = s.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() && b[i].is_ascii_whitespace() {
-        i += 1;
+/// XARGMATCH failure reporting: invalid/ambiguous + valid-args list.
+/// Mirrors argmatch_invalid + argmatch_valid + usage() (Try hint).
+fn argmatch_error<V: PartialEq>(
+    ctx: &str,
+    arg: &str,
+    problem: isize,
+    table: &[(&str, V)],
+) -> ParseError {
+    let kind = if problem == -1 {
+        "invalid argument"
+    } else {
+        "ambiguous argument"
+    };
+    let mut msg = format!("{} {} for {}", kind, quote_locale(arg), quote_locale(ctx));
+    msg.push_str("\nValid arguments are:");
+    for (i, (name, _)) in table.iter().enumerate() {
+        if i == 0 || table[i].1 != table[i - 1].1 {
+            msg.push_str(&format!("\n  - {}", quote_locale(name)));
+        } else {
+            msg.push_str(&format!(", {}", quote_locale(name)));
+        }
     }
-    if i < b.len() && b[i] == b'-' {
-        return None;
+    ParseError::argmatch(msg)
+}
+
+/// XARGMATCH: resolve ARG against (name,value) table with gnulib
+/// abbreviation rules; on failure produce the full diagnostic.
+fn xargmatch<V: Copy + PartialEq>(ctx: &str, arg: &str, table: &[(&str, V)]) -> ParseResult<V> {
+    match argmatch_index(arg, table) {
+        i if i >= 0 => Ok(table[i as usize].1),
+        i => Err(argmatch_error(ctx, arg, i, table)),
+    }
+}
+
+// ---------------------------------------------------------------- option argument tables (GNU ls.c order)
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WhenArg {
+    Always,
+    Never,
+    Auto,
+}
+
+const WHEN_ARGS: &[(&str, WhenArg)] = &[
+    ("always", WhenArg::Always),
+    ("yes", WhenArg::Always),
+    ("force", WhenArg::Always),
+    ("never", WhenArg::Never),
+    ("no", WhenArg::Never),
+    ("none", WhenArg::Never),
+    ("auto", WhenArg::Auto),
+    ("tty", WhenArg::Auto),
+    ("if-tty", WhenArg::Auto),
+];
+
+const SORT_ARGS: &[(&str, SortKey)] = &[
+    ("none", SortKey::None),
+    ("time", SortKey::Time),
+    ("size", SortKey::Size),
+    ("extension", SortKey::Extension),
+    ("version", SortKey::Version),
+    ("width", SortKey::Width),
+];
+
+const TIME_ARGS: &[(&str, TimeField)] = &[
+    ("atime", TimeField::Access),
+    ("access", TimeField::Access),
+    ("use", TimeField::Access),
+    ("ctime", TimeField::Change),
+    ("status", TimeField::Change),
+    ("mtime", TimeField::Modify),
+    ("modification", TimeField::Modify),
+    ("birth", TimeField::Birth),
+    ("creation", TimeField::Birth),
+];
+
+const FORMAT_ARGS: &[(&str, Format)] = &[
+    ("verbose", Format::Long),
+    ("long", Format::Long),
+    ("commas", Format::Commas),
+    ("horizontal", Format::Across),
+    ("across", Format::Across),
+    ("vertical", Format::Vertical),
+    ("single-column", Format::One),
+];
+
+const INDICATOR_ARGS: &[(&str, Indicator)] = &[
+    ("none", Indicator::None),
+    ("slash", Indicator::Slash),
+    ("file-type", Indicator::FileType),
+    ("classify", Indicator::Classify),
+];
+
+const QUOTE_ARGS: &[(&str, QuoteStyle)] = &[
+    ("literal", QuoteStyle::Literal),
+    ("shell", QuoteStyle::Shell),
+    ("shell-always", QuoteStyle::ShellAlways),
+    ("shell-escape", QuoteStyle::ShellEscape),
+    ("shell-escape-always", QuoteStyle::ShellEscapeAlways),
+    ("c", QuoteStyle::C),
+    ("c-maybe", QuoteStyle::CMaybe),
+    ("escape", QuoteStyle::Escape),
+    ("locale", QuoteStyle::Locale),
+    ("clocale", QuoteStyle::Clocale),
+];
+
+// ---------------------------------------------------------------- long options (GNU getopt_long table, in order)
+
+#[allow(clippy::enum_variant_names)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    NoArg,
+    ReqArg,
+    OptArg,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LongOpt {
+    name: &'static str,
+    kind: ArgKind,
+}
+
+const LONG_OPTS: &[LongOpt] = &[
+    LongOpt {
+        name: "all",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "escape",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "directory",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "dired",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "full-time",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "group-directories-first",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "human-readable",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "inode",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "kibibytes",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "numeric-uid-gid",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "no-group",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "hide-control-chars",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "reverse",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "size",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "width",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "almost-all",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "ignore-backups",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "classify",
+        kind: ArgKind::OptArg,
+    },
+    LongOpt {
+        name: "file-type",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "si",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "dereference-command-line",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "dereference-command-line-symlink-to-dir",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "hide",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "ignore",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "indicator-style",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "dereference",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "literal",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "quote-name",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "quoting-style",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "recursive",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "format",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "show-control-chars",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "sort",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "tabsize",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "time",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "time-style",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "zero",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "color",
+        kind: ArgKind::OptArg,
+    },
+    LongOpt {
+        name: "hyperlink",
+        kind: ArgKind::OptArg,
+    },
+    LongOpt {
+        name: "block-size",
+        kind: ArgKind::ReqArg,
+    },
+    LongOpt {
+        name: "context",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "author",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "help",
+        kind: ArgKind::NoArg,
+    },
+    LongOpt {
+        name: "version",
+        kind: ArgKind::NoArg,
+    },
+];
+
+/// getopt_long name resolution: exact match, else unique prefix.
+/// `arg` is the full original argv element (e.g. "--ti=mtime") for the
+/// ambiguous/unrecognized diagnostics; `raw` is the name part.
+fn resolve_long_opt(arg: &str, raw: &str) -> ParseResult<&'static LongOpt> {
+    if raw.is_empty() {
+        return Err(ParseError::usage(format!("unrecognized option '{}'", arg)));
+    }
+    if let Some(o) = LONG_OPTS.iter().find(|o| o.name == raw) {
+        return Ok(o);
+    }
+    let matches: Vec<&LongOpt> = LONG_OPTS
+        .iter()
+        .filter(|o| o.name.starts_with(raw))
+        .collect();
+    match matches.len() {
+        0 => Err(ParseError::usage(format!("unrecognized option '{}'", arg))),
+        1 => Ok(matches[0]),
+        _ => {
+            let poss = matches
+                .iter()
+                .map(|o| format!("'--{}'", o.name))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Err(ParseError::usage(format!(
+                "option '{}' is ambiguous; possibilities: {}",
+                arg, poss
+            )))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- xstrtol (gnulib)
+
+fn c_isspace(c: u8) -> bool {
+    matches!(c, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
+}
+
+/// strtoumax with base 0 (C semantics): optional '+', 0x hex, 0 octal,
+/// else decimal.  Returns (value, end offset from string start,
+/// erange flag).  On overflow returns u64::MAX with erange set.
+fn strtoumax0(b: &[u8]) -> (u64, usize, bool) {
+    let mut i = 0usize;
+    while i < b.len() && c_isspace(b[i]) {
+        i += 1;
     }
     if i < b.len() && b[i] == b'+' {
         i += 1;
     }
-    let digit_start = i;
-    let mut val: u64 = 0;
-    let mut any = false;
-    // strtoumax base 0: hex / octal / decimal.
+    let mut base: u32 = 10;
     if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] | 32) == b'x' {
-        let hs = i + 2;
-        let mut j = hs;
-        while j < b.len() && b[j].is_ascii_hexdigit() {
-            j += 1;
+        let mut k = i + 2;
+        while k < b.len() && b[k].is_ascii_hexdigit() {
+            k += 1;
         }
-        if j > hs {
-            for &d in &b[hs..j] {
-                val = val
-                    .checked_mul(16)?
-                    .checked_add((d as char).to_digit(16)? as u64)?;
-            }
-            i = j;
-            any = true;
-        } else {
-            // "0x" with no hex digits parses as just "0".
-            i = digit_start + 1;
-            val = 0;
-            any = true;
+        if k > i + 2 {
+            base = 16;
+            i += 2;
         }
     } else if i < b.len() && b[i] == b'0' {
-        let mut j = i;
-        while j < b.len() && (b'0'..=b'7').contains(&b[j]) {
-            j += 1;
-        }
-        if j > i {
-            for &d in &b[i..j] {
-                val = val.checked_mul(8)?.checked_add((d - b'0') as u64)?;
-            }
-            i = j;
-        } else {
-            i += 1;
-            val = 0;
+        base = 8;
+    }
+    let mut val: u128 = 0;
+    let mut any = false;
+    let mut overflow = false;
+    while i < b.len() {
+        let d = match (b[i] as char).to_digit(base) {
+            Some(d) => d,
+            None => break,
+        };
+        val = val * base as u128 + d as u128;
+        if val > u64::MAX as u128 {
+            val = u64::MAX as u128 + 1;
+            overflow = true;
         }
         any = true;
-    } else {
-        let mut j = i;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > i {
-            for &d in &b[i..j] {
-                val = val.checked_mul(10)?.checked_add((d - b'0') as u64)?;
-            }
-            i = j;
-            any = true;
-        }
+        i += 1;
     }
     if !any {
-        // No digits: a valid suffix implies the number is 1.
-        if i < b.len() && VALID.contains(&b[i]) {
-            val = 1;
-        } else {
-            return None;
-        }
+        // strtoumax consumed nothing: endptr = nptr (offset 0).
+        return (0, 0, false);
     }
-    // Overflow during digit parse → LONGINT_OVERFLOW (still an error here).
-    // (checked_* returned None above on overflow — treat as invalid.)
+    let v = if overflow { u64::MAX } else { val as u64 };
+    (v, i, overflow)
+}
 
-    if i < b.len() {
-        let c = b[i];
-        if !VALID.contains(&c) {
-            return None; // LONGINT_INVALID_SUFFIX_CHAR
+/// gnulib xstrtoumax for base 0.  Returns (value, ptr byte offset, err).
+/// err is a bitmask of L_OVERFLOW / L_INVALID_SUFFIX_CHAR / L_INVALID.
+fn xstrtoumax(nptr: &str, valid_suffixes: &str) -> (u64, usize, u32) {
+    let b = nptr.as_bytes();
+    // Unsigned type: leading '-' (after isspace) is LONGINT_INVALID.
+    let mut q = 0usize;
+    while q < b.len() && c_isspace(b[q]) {
+        q += 1;
+    }
+    if q < b.len() && b[q] == b'-' {
+        return (0, 0, L_INVALID);
+    }
+    let (mut tmp, ptr, of) = strtoumax0(b);
+    let mut err = 0u32;
+    if ptr == 0 {
+        // No number: a valid suffix implies the number is 1.
+        if valid_suffixes.is_empty()
+            || nptr.is_empty()
+            || !valid_suffixes.as_bytes().contains(&b[0])
+        {
+            return (0, 0, L_INVALID);
         }
-        // Power letters get optional second suffix (iB / B / D) since
-        // valid_suffixes contains '0'.
-        const POWER: &[u8] = b"EGgkKMmPtTYZ";
-        let mut suffixes = 1usize;
-        let mut base: u64 = 1024;
-        if POWER.contains(&c) {
-            if i + 2 < b.len() && b[i + 1] == b'i' && b[i + 2] == b'B' {
-                suffixes += 2;
-            } else if i + 1 < b.len() && (b[i + 1] == b'B' || b[i + 1] == b'D') {
-                base = 1000;
+        tmp = 1;
+    } else if of {
+        err |= L_OVERFLOW;
+    }
+    if ptr >= b.len() {
+        return (tmp, ptr, err);
+    }
+    let c = b[ptr];
+    if !valid_suffixes.as_bytes().contains(&c) {
+        return (tmp, ptr, err | L_INVALID_SUFFIX_CHAR);
+    }
+    const POWER: &[u8] = b"EGgkKMmPtTYZ";
+    let mut xbase: u64 = 1024;
+    let mut suffixes = 1usize;
+    if POWER.contains(&c) && valid_suffixes.as_bytes().contains(&b'0') {
+        match b.get(ptr + 1) {
+            Some(&b'i') if b.get(ptr + 2) == Some(&b'B') => suffixes += 2,
+            Some(&b'B') | Some(&b'D') => {
+                xbase = 1000;
                 suffixes += 1;
             }
-        }
-        let power: u32 = match c {
-            b'E' => 6,
-            b'G' | b'g' => 3,
-            b'k' | b'K' => 1,
-            b'M' | b'm' => 2,
-            b'P' => 5,
-            b'T' | b't' => 4,
-            b'Y' => 8,
-            b'Z' => 7,
-            _ => return None, // 'e','p','y','z','0' → INVALID_SUFFIX_CHAR
-        };
-        for _ in 0..power {
-            val = val.checked_mul(base)?;
-        }
-        i += suffixes;
-        if i < b.len() {
-            return None; // trailing garbage → INVALID_SUFFIX_CHAR
+            _ => {}
         }
     }
-    Some((val, i))
+    let scale1 = |tmp: &mut u64, f: u64| -> u32 {
+        match tmp.checked_mul(f) {
+            Some(v) => {
+                *tmp = v;
+                0
+            }
+            None => {
+                *tmp = u64::MAX;
+                L_OVERFLOW
+            }
+        }
+    };
+    macro_rules! pow_scale {
+        ($tmp:expr, $base:expr, $n:expr) => {{
+            let mut e = 0u32;
+            for _ in 0..$n {
+                e |= scale1(&mut $tmp, $base);
+            }
+            e
+        }};
+    }
+    let ovf = match c {
+        b'b' => scale1(&mut tmp, 512),
+        b'B' => scale1(&mut tmp, 1024),
+        b'c' => 0,
+        b'E' => pow_scale!(tmp, xbase, 6),
+        b'G' | b'g' => pow_scale!(tmp, xbase, 3),
+        b'k' | b'K' => pow_scale!(tmp, xbase, 1),
+        b'M' | b'm' => pow_scale!(tmp, xbase, 2),
+        b'P' => pow_scale!(tmp, xbase, 5),
+        b'Q' => pow_scale!(tmp, xbase, 10),
+        b'R' => pow_scale!(tmp, xbase, 9),
+        b'T' | b't' => pow_scale!(tmp, xbase, 4),
+        b'w' => scale1(&mut tmp, 2),
+        b'Y' => pow_scale!(tmp, xbase, 8),
+        b'Z' => pow_scale!(tmp, xbase, 7),
+        _ => return (tmp, ptr, err | L_INVALID_SUFFIX_CHAR),
+    };
+    err |= ovf;
+    let newptr = ptr + suffixes;
+    if newptr < b.len() {
+        err |= L_INVALID_SUFFIX_CHAR;
+    }
+    (tmp, newptr, err)
+}
+
+/// gnulib default_block_size: POSIXLY_CORRECT → 512, else 1024.
+fn default_block_size() -> u64 {
+    if std::env::var_os("POSIXLY_CORRECT").is_some() {
+        512
+    } else {
+        1024
+    }
+}
+
+/// gnulib humblock: parse a --block-size / BLOCK_SIZE spec.
+/// spec=None walks the BLOCK_SIZE/BLOCKSIZE env chain.
+/// Returns (human_opts, block_size, strtol_error).
+fn humblock(spec: Option<&str>) -> (u32, u64, u32) {
+    let mut opts = 0u32;
+    let env_bs;
+    let spec = match spec {
+        Some(s) => s,
+        None => {
+            if let Ok(v) = std::env::var("BLOCK_SIZE") {
+                env_bs = v;
+                env_bs.as_str()
+            } else if let Ok(v) = std::env::var("BLOCKSIZE") {
+                env_bs = v;
+                env_bs.as_str()
+            } else {
+                return (0, default_block_size(), L_OK);
+            }
+        }
+    };
+    let mut spec = spec;
+    if let Some(r) = spec.strip_prefix('\'') {
+        opts |= H_GROUP_DIGITS;
+        spec = r;
+    }
+    const BSA: &[(&str, u32)] = &[
+        ("human-readable", H_AUTOSCALE | H_SI | H_BASE_1024),
+        ("si", H_AUTOSCALE | H_SI),
+    ];
+    if let i @ 0.. = argmatch_index(spec, BSA) {
+        opts |= BSA[i as usize].1;
+        return (opts, 1, L_OK);
+    }
+    let (val, ptr, e) = xstrtoumax(spec, "eEgGkKmMpPtTyYzZ0");
+    if e != L_OK {
+        return (0, val, e);
+    }
+    // humblock flag detection: walk spec while non-digit up to ptr.
+    let bytes = spec.as_bytes();
+    let mut j = 0usize;
+    loop {
+        let c = if j < bytes.len() { bytes[j] } else { 0 };
+        if c.is_ascii_digit() {
+            break;
+        }
+        if j == ptr {
+            opts |= H_SI;
+            if ptr > 0 {
+                let last = bytes[ptr - 1];
+                if last == b'B' {
+                    opts |= H_B;
+                }
+                if last != b'B' || (ptr >= 2 && bytes[ptr - 2] == b'i') {
+                    opts |= H_BASE_1024;
+                }
+            }
+            break;
+        }
+        j += 1;
+    }
+    (opts, val, L_OK)
+}
+
+/// gnulib human_options for an explicit spec string.
+/// Returns (human_opts, block_size, strtol_error).
+fn human_options(spec: &str) -> (u32, u64, u32) {
+    let (o, mut bs, mut e) = humblock(Some(spec));
+    if bs == 0 {
+        bs = default_block_size();
+        e = L_INVALID;
+    }
+    (o, bs, e)
+}
+
+/// Env-path variant: the strtol error is ignored by the caller (ls.c
+/// discards the return value of human_options there).
+fn human_options_env(spec: Option<&str>) -> (u32, u64) {
+    let (o, mut bs, _e) = humblock(spec);
+    if bs == 0 {
+        bs = default_block_size();
+    }
+    (o, bs)
+}
+
+/// decode_line_length (ls.c): xstrtoumax base 0, no suffixes.
+/// Overflow/too-large → 0 (infinite); invalid → -1.
+fn decode_line_length(spec: &str) -> i64 {
+    let (v, _p, e) = xstrtoumax(spec, "");
+    match e {
+        L_OK => {
+            if v <= i64::MAX as u64 {
+                v as i64
+            } else {
+                0
+            }
+        }
+        L_OVERFLOW => 0,
+        _ => -1,
+    }
+}
+
+/// xnumtoumax for -T/--tabsize (base 0, min 0, max PTRDIFF_MAX).
+fn parse_tabsize(spec: &str) -> ParseResult<i64> {
+    let (v, _p, e) = xstrtoumax(spec, "");
+    let errno_suffix = if e == L_OVERFLOW {
+        Some("Value too large for defined data type")
+    } else if e & L_INVALID_SUFFIX_CHAR != 0 && e & L_OVERFLOW != 0 {
+        None // LONGINT_INVALID_SUFFIX_CHAR_WITH_OVERFLOW → errno = 0
+    } else if e == L_OK {
+        if v > i64::MAX as u64 {
+            Some("Value too large for defined data type")
+        } else {
+            return Ok(v as i64);
+        }
+    } else {
+        None
+    };
+    let mut m = format!("invalid tab size: {}", quote_locale(spec));
+    if let Some(s) = errno_suffix {
+        m.push_str(": ");
+        m.push_str(s);
+    }
+    Err(ParseError::fatal(m))
 }
 
 /// Parse args. Returns (options, operands). mode set by caller via set_mode.
-pub fn parse_args(args: &[String]) -> Result<(LsOptions, Vec<String>), String> {
+/// Parse args. Returns (options, operands).
+pub fn parse_args(args: &[String]) -> ParseResult<(LsOptions, Vec<String>)> {
     parse_args_mode(LsMode::Ls, args)
 }
 
-pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<String>), String> {
+/// Faithful port of ls.c decode_switches(): getopt_long emulation over
+/// the optstring "abcdfghiklmnopqrstuvw:xABCDFGHI:LNQRST:UXZ1" plus the
+/// long_options table.  Options may appear after operands (getopt
+/// permutation); `--` ends option processing.
+pub fn parse_args_mode(mode: LsMode, args: &[String]) -> ParseResult<(LsOptions, Vec<String>)> {
     let mut o = LsOptions {
         mode,
         ..Default::default()
     };
-    if mode == LsMode::Dir {
-        // GNU dir prepends "-C -b": the default format is a fallback,
-        // so explicit user format flags (-1/-x/-l/...) still win.
-        o.format = Format::Vertical;
-        o.quote = QuoteStyle::Escape;
-    } else if mode == LsMode::Vdir {
-        // GNU vdir prepends "-l -b" likewise.
-        o.format = Format::Long;
-        o.long = true;
-        o.quote = QuoteStyle::Escape;
-    }
+    let tty = std::io::stdout().is_terminal();
     let mut files: Vec<String> = Vec::new();
     let mut i = 0usize;
     let mut end_opts = false;
     while i < args.len() {
-        let a = &args[i];
+        let a = args[i].clone();
         if end_opts || !a.starts_with('-') || a == "-" {
-            files.push(a.clone());
+            files.push(a);
             i += 1;
             continue;
         }
@@ -2986,27 +3801,33 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
             continue;
         }
         if let Some(long) = a.strip_prefix("--") {
-            let (name, val) = match long.split_once('=') {
+            let (raw, val) = match long.split_once('=') {
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (long, None),
             };
-            let need = |i: &mut usize, name: &str| -> Result<String, String> {
-                if let Some(v) = &val {
-                    return Ok(v.clone());
+            let opt = resolve_long_opt(&a, raw)?;
+            let optarg: Option<String> = match opt.kind {
+                ArgKind::NoArg => {
+                    if val.is_some() {
+                        return Err(ParseError::usage(format!(
+                            "option '--{}' doesn't allow an argument",
+                            opt.name
+                        )));
+                    }
+                    None
                 }
-                need_arg(args, i, name)
+                ArgKind::ReqArg => Some(match val {
+                    Some(v) => v,
+                    None => need_arg(args, &mut i, &format!("--{}", opt.name))?,
+                }),
+                ArgKind::OptArg => val,
             };
-            match name {
-                "help" => return Err("__help__".to_string()),
-                "version" => return Err("__version__".to_string()),
-                "all" => {
-                    o.all = true;
-                    o.dot_mode = 2;
-                }
-                "almost-all" => {
-                    o.almost_all = true;
-                    o.dot_mode = 1;
-                }
+            let req = |optarg: &Option<String>| -> String { optarg.clone().unwrap() };
+            match opt.name {
+                "help" => return Err(ParseError::sentinel("__help__")),
+                "version" => return Err(ParseError::sentinel("__version__")),
+                "all" => o.dot_mode = 2,
+                "almost-all" => o.dot_mode = 1,
                 "author" => o.author = true,
                 "escape" => {
                     o.quote = QuoteStyle::Escape;
@@ -3016,16 +3837,16 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 "dired" => o.dired = true,
                 "context" => o.context = true,
                 "zero" => {
-                    // GNU ZERO_OPTION: NUL line endings, no control-char
-                    // hiding, one-per-line unless already long, no color,
-                    // literal quoting.
+                    // GNU ZERO_OPTION: NUL endings, show control chars,
+                    // one-per-line unless already long, no color, literal.
                     o.eol_nul = true;
-                    o.hide_control = false;
+                    o.hide_control_opt = 0;
                     if !(o.format_explicit && o.format == Format::Long) {
                         o.format = Format::One;
                         o.format_explicit = true;
                     }
                     o.color = ColorMode::Never;
+                    o.hyperlink = false;
                     o.quote = QuoteStyle::Literal;
                     o.quote_set = true;
                 }
@@ -3044,7 +3865,6 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.file_human_opts = o.human_opts;
                     o.block_size = 1;
                     o.file_block_size = 1;
-                    o.block_size_explicit = true;
                     o.human = true;
                 }
                 "si" => {
@@ -3052,44 +3872,34 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.file_human_opts = o.human_opts;
                     o.block_size = 1;
                     o.file_block_size = 1;
-                    o.block_size_explicit = true;
                     o.human = true;
                 }
                 "dereference" => o.dereference = Deref::Always,
                 "hide" => {
-                    let p = need(&mut i, "--hide")?;
+                    let p = req(&optarg);
                     o.hide.push(p);
                 }
-                "hide-control-chars" => o.hide_control = true,
-                "show-control-chars" => o.hide_control = false,
+                "hide-control-chars" => o.hide_control_opt = 1,
+                "show-control-chars" => o.hide_control_opt = 0,
                 "indicator-style" => {
-                    let v = need(&mut i, "--indicator-style")?;
-                    o.classify = match v.as_str() {
-                        "none" => Indicator::None,
-                        "slash" => Indicator::Slash,
-                        "file-type" => Indicator::FileType,
-                        "classify" => Indicator::Classify,
-                        _ => return Err(format!("invalid argument {} for --indicator-style", v)),
-                    };
+                    let v = req(&optarg);
+                    o.classify = xargmatch("--indicator-style", &v, INDICATOR_ARGS)?;
                 }
                 "file-type" => o.classify = Indicator::FileType,
                 "classify" => {
-                    // optional =WHEN
-                    o.classify = Indicator::Classify;
+                    // optional =WHEN (when_args); absent → always, and the
+                    // style is only applied when the WHEN resolves true.
+                    let w = match &optarg {
+                        Some(v) => xargmatch("--classify", v, WHEN_ARGS)?,
+                        None => WhenArg::Always,
+                    };
+                    if w == WhenArg::Always || (w == WhenArg::Auto && tty) {
+                        o.classify = Indicator::Classify;
+                    }
                 }
                 "format" => {
-                    let v = need(&mut i, "--format")?;
-                    o.format = match v.as_str() {
-                        "across" | "horizontal" => Format::Across,
-                        "commas" => Format::Commas,
-                        "long" | "verbose" => {
-                            o.long = true;
-                            Format::Long
-                        }
-                        "single-column" => Format::One,
-                        "vertical" => Format::Vertical,
-                        _ => return Err(format!("invalid argument {} for --format", v)),
-                    };
+                    let v = req(&optarg);
+                    o.format = xargmatch("--format", &v, FORMAT_ARGS)?;
                     o.format_explicit = true;
                 }
                 "full-time" => {
@@ -3101,117 +3911,130 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 "group-directories-first" => o.group_dirs_first = true,
                 "no-group" => o.no_group = true,
                 "color" => {
-                    let v = if let Some(v) = &val {
-                        v.clone()
-                    } else {
-                        // --color with no = → always? GNU: --color alone = always
-                        "always".to_string()
+                    let w = match &optarg {
+                        Some(v) => xargmatch("--color", v, WHEN_ARGS)?,
+                        None => WhenArg::Always,
                     };
-                    // but --color (no arg at all) → always; handle below via val presence
-                    o.color = match v.as_str() {
-                        "always" => ColorMode::Always,
-                        "auto" => ColorMode::Auto,
-                        "never" => ColorMode::Never,
-                        _ => return Err(format!("invalid argument {} for --color", v)),
+                    o.color = match w {
+                        WhenArg::Always => ColorMode::Always,
+                        WhenArg::Never => ColorMode::Never,
+                        WhenArg::Auto => ColorMode::Auto,
                     };
-                    if val.is_none() {
-                        o.color = ColorMode::Always;
-                    }
                 }
-                "hyperlink" => {}
-                "quoting-style" => {
-                    let v = need(&mut i, "--quoting-style")?;
-                    o.quote = match v.as_str() {
-                        "literal" => QuoteStyle::Literal,
-                        "shell" => QuoteStyle::Shell,
-                        "shell-always" => QuoteStyle::ShellAlways,
-                        "shell-escape" => QuoteStyle::ShellEscape,
-                        "shell-escape-always" => QuoteStyle::ShellEscapeAlways,
-                        "c" => QuoteStyle::C,
-                        "c-maybe" => QuoteStyle::CMaybe,
-                        "escape" => QuoteStyle::Escape,
-                        "locale" | "clocale" => QuoteStyle::Locale,
-                        _ => return Err(format!("invalid argument {} for --quoting-style", v)),
+                "hyperlink" => {
+                    let w = match &optarg {
+                        Some(v) => xargmatch("--hyperlink", v, WHEN_ARGS)?,
+                        None => WhenArg::Always,
                     };
+                    o.hyperlink = w == WhenArg::Always || (w == WhenArg::Auto && tty);
+                }
+                "quoting-style" => {
+                    let v = req(&optarg);
+                    o.quote = xargmatch("--quoting-style", &v, QUOTE_ARGS)?;
                     o.quote_set = true;
                 }
                 "sort" => {
-                    let v = need(&mut i, "--sort")?;
-                    o.sort = Some(match v.as_str() {
-                        "none" => SortKey::None,
-                        "time" => SortKey::Time,
-                        "size" => SortKey::Size,
-                        "extension" => SortKey::Extension,
-                        "width" => SortKey::Width,
-                        "version" => SortKey::Version,
-                        "name" => SortKey::Name,
-                        _ => return Err(format!("invalid argument {} for --sort", v)),
-                    });
+                    let v = req(&optarg);
+                    o.sort = Some(xargmatch("--sort", &v, SORT_ARGS)?);
                 }
                 "time" => {
-                    let v = need(&mut i, "--time")?;
-                    o.time_field = match v.as_str() {
-                        "atime" | "access" | "use" => TimeField::Access,
-                        "ctime" | "status" => TimeField::Change,
-                        "mtime" | "modify" => TimeField::Modify,
-                        "birth" | "creation" => TimeField::Birth,
-                        _ => return Err(format!("invalid argument {} for --time", v)),
-                    };
+                    let v = req(&optarg);
+                    o.time_field = xargmatch("--time", &v, TIME_ARGS)?;
                 }
                 "time-style" => {
-                    o.time_style = need(&mut i, "--time-style")?;
+                    o.time_style = req(&optarg);
                 }
                 "width" => {
-                    let v = need(&mut i, "--width")?;
-                    o.width = v
-                        .parse()
-                        .map_err(|_| format!("invalid line width: {}", v))?;
+                    let v = req(&optarg);
+                    let d = decode_line_length(&v);
+                    if d < 0 {
+                        return Err(ParseError::fatal(format!(
+                            "invalid line width: {}",
+                            quote_locale(&v)
+                        )));
+                    }
+                    o.width = d;
+                }
+                "tabsize" => {
+                    let v = req(&optarg);
+                    o.tabsize = parse_tabsize(&v)?;
                 }
                 "block-size" => {
-                    let v = need(&mut i, "--block-size")?;
-                    let (h, bs) = human_options(&v)
-                        .ok_or_else(|| format!("invalid --block-size argument {}", v))?;
-                    o.human_opts = h;
-                    o.file_human_opts = h;
-                    o.block_size = bs;
-                    o.file_block_size = bs;
-                    o.block_size_explicit = true;
+                    let v = req(&optarg);
+                    let (h, bs, e) = human_options(&v);
+                    match e {
+                        L_OK => {
+                            o.human_opts = h;
+                            o.file_human_opts = h;
+                            o.block_size = bs;
+                            o.file_block_size = bs;
+                            o.human = true;
+                        }
+                        L_OVERFLOW => {
+                            return Err(ParseError::fatal(format!(
+                                "--block-size argument '{}' too large",
+                                v
+                            )));
+                        }
+                        L_INVALID => {
+                            return Err(ParseError::fatal(format!(
+                                "invalid --block-size argument '{}'",
+                                v
+                            )));
+                        }
+                        _ => {
+                            return Err(ParseError::fatal(format!(
+                                "invalid suffix in --block-size argument '{}'",
+                                v
+                            )));
+                        }
+                    }
                 }
                 "ignore" => {
-                    let p = need(&mut i, "--ignore")?;
+                    let p = req(&optarg);
                     o.ignores.push(p);
                 }
+                "kibibytes" => o.kibibytes = true,
+                "ignore-backups" => {
+                    o.ignores.push("*~".to_string());
+                    o.ignores.push(".*~".to_string());
+                }
+                "literal" => {
+                    o.quote = QuoteStyle::Literal;
+                    o.quote_set = true;
+                }
+                "quote-name" => {
+                    o.quote = QuoteStyle::C;
+                    o.quote_set = true;
+                }
                 "dereference-command-line" => o.dereference = Deref::Args,
-                "dereference-command-line-symlink-to-dir" => o.dereference = Deref::ArgsToDir,
-                _ => return Err(format!("unrecognized option '--{}'", name)),
+                "dereference-command-line-symlink-to-dir" => {
+                    o.dereference = Deref::ArgsToDir;
+                }
+                _ => return Err(ParseError::usage(format!("unrecognized option '{}'", a))),
             }
             i += 1;
             continue;
         }
-        // short options cluster
+        // short option cluster (optstring: arg-taking are w, I, T)
         let chars: Vec<char> = a[1..].chars().collect();
         let mut j = 0usize;
         while j < chars.len() {
             let c = chars[j];
-            let mut take_val = |j: &mut usize| -> Result<String, String> {
-                // rest of cluster or next arg
-                if *j + 1 < chars.len() {
-                    let s: String = chars[*j + 1..].iter().collect();
-                    *j = chars.len();
-                    Ok(s)
-                } else {
-                    need_arg_short(args, &mut i, c)
-                }
-            };
+            macro_rules! take_val {
+                () => {{
+                    if j + 1 < chars.len() {
+                        let s: String = chars[j + 1..].iter().collect();
+                        j = chars.len();
+                        s
+                    } else {
+                        need_arg_short(args, &mut i, c)?
+                    }
+                }};
+            }
             match c {
-                'a' => {
-                    o.all = true;
-                    o.dot_mode = 2;
-                }
-                'A' => {
-                    o.almost_all = true;
-                    o.dot_mode = 1;
-                }
+                'a' => o.dot_mode = 2,
+                'A' => o.dot_mode = 1,
                 'b' => {
                     o.quote = QuoteStyle::Escape;
                     o.quote_set = true;
@@ -3219,15 +4042,16 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 'c' => o.time_field = TimeField::Change,
                 'd' => o.directory = true,
                 'f' => {
-                    // GNU: -f is -aU -1 --color=none --hyperlink=none while
-                    // disabling -s; if format_opt == long_format it is reset
-                    // to -1 (mode default), not to one-per-line.
+                    // GNU: -a -U -1-ish --color=none --hyperlink=none -s off;
+                    // only a long format is reset (to the mode default).
+                    o.dot_mode = 2;
                     o.unsorted_f = true;
                     o.sort = Some(SortKey::None);
                     if o.format_explicit && o.format == Format::Long {
                         o.format_explicit = false;
                     }
                     o.color = ColorMode::Never;
+                    o.hyperlink = false;
                     o.blocks = false;
                 }
                 'F' => o.classify = Indicator::Classify,
@@ -3243,13 +4067,12 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.file_human_opts = o.human_opts;
                     o.block_size = 1;
                     o.file_block_size = 1;
-                    o.block_size_explicit = true;
                     o.human = true;
                 }
                 'H' => o.dereference = Deref::Args,
                 'i' => o.inode = true,
                 'I' => {
-                    let p = take_val(&mut j)?;
+                    let p = take_val!();
                     o.ignores.push(p);
                 }
                 'k' => o.kibibytes = true,
@@ -3280,11 +4103,10 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.format_explicit = true;
                 }
                 'p' => o.classify = Indicator::Slash,
-                'q' => o.hide_control = true,
+                'q' => o.hide_control_opt = 1,
                 'Q' => {
                     o.quote = QuoteStyle::C;
                     o.quote_set = true;
-                    o.hide_control = false;
                 }
                 'r' => o.reverse = true,
                 'R' => o.recursive = true,
@@ -3292,17 +4114,22 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 'S' => o.sort = Some(SortKey::Size),
                 't' => o.sort = Some(SortKey::Time),
                 'T' => {
-                    let v = take_val(&mut j)?;
-                    o.tabsize = v.parse().map_err(|_| format!("invalid tab size: {}", v))?;
+                    let v = take_val!();
+                    o.tabsize = parse_tabsize(&v)?;
                 }
                 'u' => o.time_field = TimeField::Access,
                 'U' => o.sort = Some(SortKey::None),
                 'v' => o.sort = Some(SortKey::Version),
                 'w' => {
-                    let v = take_val(&mut j)?;
-                    o.width = v
-                        .parse()
-                        .map_err(|_| format!("invalid line width: {}", v))?;
+                    let v = take_val!();
+                    let d = decode_line_length(&v);
+                    if d < 0 {
+                        return Err(ParseError::fatal(format!(
+                            "invalid line width: {}",
+                            quote_locale(&v)
+                        )));
+                    }
+                    o.width = d;
                 }
                 'x' => {
                     o.format = Format::Across;
@@ -3314,7 +4141,7 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.format_explicit = true;
                 }
                 '1' => {
-                    // GNU: -1 has no effect after -l (format_opt == long).
+                    // GNU: -1 has no effect while format_opt == long_format.
                     if !(o.format_explicit && o.format == Format::Long) {
                         o.format = Format::One;
                         o.format_explicit = true;
@@ -3326,8 +4153,7 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.ignores.push(".*~".to_string());
                 }
                 'D' => o.dired = true,
-                '?' => return Err("__help__".to_string()),
-                _ => return Err(format!("invalid option -- '{}'", c)),
+                _ => return Err(ParseError::usage(format!("invalid option -- '{}'", c))),
             }
             j += 1;
         }
@@ -3340,6 +4166,29 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
 
 fn is_terminal() -> bool {
     std::io::stdout().is_terminal()
+}
+
+/// gnulib hard_locale(LC_TIME): false only for the C/POSIX locale.
+fn hard_time_locale() -> bool {
+    let v = std::env::var("LC_ALL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("LC_TIME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("LANG").ok());
+    match v {
+        None => false,
+        Some(s) => s != "C" && s != "POSIX",
+    }
+}
+
+/// TIOCGWINSZ ws_col on stdout, or -1 when unavailable/zero (GNU ls.c).
+fn tty_winsize_col() -> Option<i64> {
+    let w = rustix::termios::tcgetwinsize(rustix::stdio::stdout()).ok()?;
+    if w.ws_col == 0 {
+        Some(-1)
+    } else {
+        Some(i64::from(w.ws_col))
+    }
 }
 
 /// Resolve format: explicit user option or the ls_mode default.
@@ -3380,105 +4229,216 @@ pub fn run_mode(
     let mut opts = opts_in.clone();
     opts.mode = mode;
     let is_tty = is_terminal();
+    let mut pre_err = String::new();
 
-    // quoting style resolution
+    // ---- quoting style resolution (GNU decode_switches tail) ----
+    // quoting_style_opt (-1 unset) → QUOTING_STYLE env (ARGMATCH, silent
+    // on failure + warning) → mode/tty default.
+    let mut quoting_env_bad = false;
     if !opts.quote_set {
-        // quote field already defaulted per mode; env QUOTING_STYLE overrides
         if let Ok(qs) = std::env::var("QUOTING_STYLE") {
-            let q = match qs.as_str() {
-                "literal" => Some(QuoteStyle::Literal),
-                "shell" => Some(QuoteStyle::Shell),
-                "shell-always" => Some(QuoteStyle::ShellAlways),
-                "shell-escape-always" => Some(QuoteStyle::ShellEscapeAlways),
-                "shell-escape" => Some(QuoteStyle::ShellEscape),
-                "c" => Some(QuoteStyle::C),
-                "c-maybe" => Some(QuoteStyle::CMaybe),
-                "escape" => Some(QuoteStyle::Escape),
-                "locale" | "clocale" => Some(QuoteStyle::Locale),
-                _ => None,
-            };
-            if let Some(q) = q {
-                opts.quote = q;
+            match argmatch_index(&qs, QUOTE_ARGS) {
+                i if i >= 0 => {
+                    opts.quote = QUOTE_ARGS[i as usize].1;
+                    opts.quote_set = true;
+                }
+                _ => {
+                    quoting_env_bad = true;
+                    pre_err.push_str(&format!(
+                        "{}: ignoring invalid value of environment variable \
+                         QUOTING_STYLE: {}\n",
+                        prog,
+                        quote_locale(&qs)
+                    ));
+                }
             }
-        } else if matches!(mode, LsMode::Ls) {
-            opts.quote = if is_tty {
-                QuoteStyle::ShellEscape
-            } else {
-                QuoteStyle::Literal
-            };
         }
-        // dir/vdir keep Escape default
+        if !opts.quote_set {
+            match mode {
+                LsMode::Ls => {
+                    opts.quote = if is_tty {
+                        QuoteStyle::ShellEscape
+                    } else {
+                        QuoteStyle::Literal
+                    };
+                }
+                _ => opts.quote = QuoteStyle::Escape,
+            }
+        }
+        let _ = quoting_env_bad;
     }
 
-    // hide_control default: tty only (unless -q/--show-control-chars)
-    // (opts.hide_control already set by flags; default false ≈ non-tty)
+    // qmark_funny_chars: hide_control_chars_opt < 0 → ls-on-tty.
+    opts.hide_control = if opts.hide_control_opt < 0 {
+        matches!(mode, LsMode::Ls) && is_tty
+    } else {
+        opts.hide_control_opt != 0
+    };
 
     let format = resolve_format(&opts, is_tty);
-    // GNU prints long-format fields iff format == long_format; there is no
-    // separate "long" flag. Normalize so field-width/emit paths agree.
     opts.long = format == Format::Long;
+
+    // dereference default (GNU DEREF_UNDEFINED resolution).
+    if matches!(opts.dereference, Deref::Unspecified) {
+        opts.dereference =
+            if opts.directory || opts.classify == Indicator::Classify || format == Format::Long {
+                Deref::Never
+            } else {
+                Deref::ArgsToDir
+            };
+    }
+
+    // ---- time style (GNU decode_switches tail; long format only) ----
+    // style = --time-style, else $TIME_STYLE, else "locale".  Repeated
+    // "posix-" prefixes are stripped only in a hard LC_TIME locale; in
+    // the POSIX locale the whole spec is ignored.  "+" starts a
+    // strftime format (one '\n' splits non-recent/recent).  Anything
+    // else is argmatch'ed against the four named styles.
+    if format == Format::Long {
+        let style = if opts.time_style.is_empty() {
+            std::env::var("TIME_STYLE").unwrap_or_else(|_| "locale".to_string())
+        } else {
+            opts.time_style.clone()
+        };
+        let mut rest = style.as_str();
+        let mut ignore_style = false;
+        while let Some(r) = rest.strip_prefix("posix-") {
+            if !hard_time_locale() {
+                ignore_style = true;
+                break;
+            }
+            rest = r;
+        }
+        if !ignore_style {
+            if let Some(p0) = rest.strip_prefix('+') {
+                match p0.find('\n') {
+                    Some(nl) => {
+                        let f0 = &p0[..nl];
+                        let f1 = &p0[nl + 1..];
+                        if f1.contains('\n') {
+                            return (
+                                String::new(),
+                                format!(
+                                    "{}: invalid time style format {}\n",
+                                    prog,
+                                    quote_locale(f0)
+                                ),
+                                2,
+                            );
+                        }
+                        opts.time_fmts = Some((f0.to_string(), f1.to_string()));
+                    }
+                    None => {
+                        opts.time_fmts = Some((p0.to_string(), p0.to_string()));
+                    }
+                }
+            } else {
+                const TS: &[(&str, i32)] =
+                    &[("full-iso", 0), ("long-iso", 1), ("iso", 2), ("locale", 3)];
+                match argmatch_index(rest, TS) {
+                    i if i >= 0 => {}
+                    i => {
+                        let kind = if i == -1 {
+                            "invalid argument"
+                        } else {
+                            "ambiguous argument"
+                        };
+                        let mut m = format!(
+                            "{}: {} {} for {}\nValid arguments are:\n",
+                            prog,
+                            kind,
+                            quote_locale(rest),
+                            quote_locale("time style")
+                        );
+                        for (n, _) in TS {
+                            m.push_str(&format!("  - [posix-]{}\n", n));
+                        }
+                        m.push_str(
+                            "  - +FORMAT (e.g., +%H:%M) for a 'date'-style \
+                             format\n",
+                        );
+                        m.push_str(&format!("Try '{} --help' for more information.\n", prog));
+                        return (String::new(), m, 2);
+                    }
+                }
+            }
+        }
+    }
+
+    let color_on = match opts.color {
+        ColorMode::Always => true,
+        ColorMode::Never => false,
+        ColorMode::Auto => is_tty,
+    };
     let sort = effective_sort(&opts, format);
 
-    // block size resolution
-    if !opts.block_size_explicit {
-        // LS_BLOCK_SIZE / BLOCK_SIZE env
-        let env_bs = std::env::var("LS_BLOCK_SIZE")
-            .ok()
-            .or_else(|| std::env::var("BLOCK_SIZE").ok());
-        if let Some(v) = env_bs {
-            if let Some((h, bs)) = human_options(&v) {
-                opts.human_opts = h;
-                opts.file_human_opts = h;
-                opts.block_size = bs;
-                opts.file_block_size = bs;
-                opts.block_size_explicit = true;
-            }
+    // ---- block size resolution (GNU: if (!output_block_size)) ----
+    if opts.block_size == 0 {
+        let ls_bs = std::env::var("LS_BLOCK_SIZE").ok();
+        let (h, bs) = human_options_env(ls_bs.as_deref());
+        opts.human_opts = h;
+        opts.block_size = bs;
+        if ls_bs.is_some() || std::env::var("BLOCK_SIZE").is_ok() {
+            opts.file_human_opts = h;
+            opts.file_block_size = bs;
         }
         if opts.kibibytes {
             opts.human_opts = 0;
             opts.block_size = 1024;
         }
     }
-    if opts.block_size == 0 {
-        opts.block_size = 1024;
-    }
 
-    // line length
-    let needs_width = matches!(format, Format::Vertical | Format::Across | Format::Commas)
-        || matches!(opts.color, ColorMode::Always)
-        || (opts.color == ColorMode::Auto && is_tty);
-    let mut line_length: i64 = if opts.width >= 0 {
-        opts.width
-    } else if needs_width {
-        if let Ok(c) = std::env::var("COLUMNS") {
-            c.parse().unwrap_or(80)
-        } else {
-            80
+    // ---- line length (GNU decode_switches tail) ----
+    let columnar = matches!(format, Format::Vertical | Format::Across | Format::Commas) || color_on;
+    let mut linelen: i64 = opts.width;
+    if columnar {
+        if linelen < 0 {
+            // winsize ioctl first, then COLUMNS env.
+            linelen = tty_winsize_col().unwrap_or(-1);
+        }
+        if linelen < 0 {
+            if let Ok(p) = std::env::var("COLUMNS") {
+                if !p.is_empty() {
+                    let d = decode_line_length(&p);
+                    if d < 0 {
+                        pre_err.push_str(&format!(
+                            "{}: ignoring invalid width in environment \
+                             variable COLUMNS: {}\n",
+                            prog,
+                            quote_locale(&p)
+                        ));
+                    } else {
+                        linelen = d;
+                    }
+                }
+            }
+        }
+    }
+    let line_length = if linelen < 0 { 80 } else { linelen as usize };
+
+    // ---- tabsize ----
+    let mut tabsize: usize = if opts.tabsize >= 0 {
+        opts.tabsize as usize
+    } else if columnar {
+        match std::env::var("TABSIZE") {
+            Ok(p) => {
+                let (v, _ptr, e) = xstrtoumax(&p, "");
+                if e == L_OK {
+                    v as usize
+                } else {
+                    pre_err.push_str(&format!(
+                        "{}: ignoring invalid tab size in environment \
+                         variable TABSIZE: {}\n",
+                        prog,
+                        quote_locale(&p)
+                    ));
+                    8
+                }
+            }
+            Err(_) => 8,
         }
     } else {
         0
-    };
-    if line_length < 0 {
-        line_length = 80;
-    }
-    let line_length = line_length as usize;
-
-    // tabsize
-    let mut tabsize: i64 = if opts.tabsize >= 0 {
-        opts.tabsize
-    } else if let Ok(t) = std::env::var("TABSIZE") {
-        t.parse().unwrap_or(8)
-    } else {
-        8
-    };
-    if tabsize < 0 {
-        tabsize = 8;
-    }
-    // colors disable tabs
-    let color_on = match opts.color {
-        ColorMode::Always => true,
-        ColorMode::Never => false,
-        ColorMode::Auto => is_tty,
     };
     if color_on {
         tabsize = 0;
@@ -3517,9 +4477,8 @@ pub fn run_mode(
         prog: prog.to_string(),
     };
 
-    // GNU: --dired is meaningful only with --format=long and sans
-    // --hyperlink; otherwise it is silently ignored.
-    let dired = opts.dired && format == Format::Long;
+    // GNU: --dired &= (format == long_format) && !print_hyperlink.
+    let dired = opts.dired && format == Format::Long && !opts.hyperlink;
 
     let mut eng = Engine {
         opts: &opts,
@@ -3563,10 +4522,8 @@ pub fn run_mode(
         let _ = (follow, is_arg);
         // GNU: command_line_arg always stats (lstat or stat per deref)
         let do_stat = match opts.dereference {
-            Deref::Always => true,
-            Deref::Args => true,
-            Deref::ArgsToDir => true,
-            Deref::Never => false,
+            Deref::Always | Deref::Args | Deref::ArgsToDir => true,
+            Deref::Never | Deref::Unspecified => false,
         };
         // For ArgsToDir we stat then maybe lstat.
         let mut e = if do_stat {
@@ -3666,7 +4623,9 @@ pub fn run_mode(
         ));
     }
 
-    (eng.out, eng.err, eng.status)
+    let mut err = pre_err;
+    err.push_str(&eng.err);
+    (eng.out, err, eng.status)
 }
 
 /// Emit a //DIRED// or //SUBDIRED// line: prefix followed by flattened
@@ -3693,6 +4652,7 @@ fn quote_style_name(q: QuoteStyle) -> &'static str {
         QuoteStyle::ShellAlways => "shell-always",
         QuoteStyle::ShellEscapeAlways => "shell-escape-always",
         QuoteStyle::Locale => "locale",
+        QuoteStyle::Clocale => "clocale",
     }
 }
 
