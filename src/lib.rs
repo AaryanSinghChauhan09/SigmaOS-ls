@@ -157,6 +157,8 @@ pub const H_AUTOSCALE: u32 = 1;
 pub const H_SI: u32 = 2;
 pub const H_BASE_1024: u32 = 4;
 pub const H_B: u32 = 8;
+/// human_group_digits ('-prefixed --block-size specs); unused by human_readable.
+pub const H_GROUP_DIGITS: u32 = 16;
 
 impl Default for LsOptions {
     fn default() -> Self {
@@ -940,51 +942,186 @@ impl ColorDb {
 /// gnulib human_readable approximation.
 /// n units of from_block_size bytes -> expressed in to_block_size units,
 /// then autoscale with suffixes when H_AUTOSCALE.
+/// Faithful port of gnulib human_readable() for the option surface ls uses.
+/// inexact_style is always human_ceiling (0): ls never passes a rounding
+/// flag, and gnulib's enum makes "no flag" == human_ceiling.
 fn human_readable(n: u64, opts: u32, from: u64, to: u64) -> String {
+    const EXP_MAX: i64 = 10; // power_letter has 11 entries (0..='Q')
     if to == 0 {
         return n.to_string();
     }
-    // value in "to"-sized blocks, as rational n*from/to
-    let base = n as u128 * from as u128;
-    let to = to as u128;
-    if opts & H_AUTOSCALE == 0 {
-        // plain integer: round to nearest? human.c truncates via integer math
-        // with rounding controlled by opts; default = round half up on the
-        // scaled value. For block counts GNU effectively prints ceil for -s?
-        // Empirically ls -s prints blocks/2 rounded... use round-half-up.
-        let v = (base + to / 2) / to;
-        return v.to_string();
-    }
-    // autoscale: find suffix
-    let base_1024 = opts & H_BASE_1024 != 0 || opts & H_SI == 0;
-    let base_unit: u128 = if opts & H_SI != 0 && opts & H_BASE_1024 == 0 {
-        1000
-    } else {
-        1024
-    };
-    let mut val = base as f64 / to as f64;
-    let suffixes: &[&str] = if base_1024 {
-        &["", "K", "M", "G", "T", "P", "E", "Z", "Y"]
-    } else {
-        &["", "k", "M", "G", "T", "P", "E", "Z", "Y"]
-    };
-    let mut idx = 0usize;
-    while val >= base_unit as f64 && idx + 1 < suffixes.len() {
-        val /= base_unit as f64;
-        idx += 1;
-    }
-    if idx == 0 {
-        // no suffix: print like integer or with decimals?
-        if val < 10.0 && val.fract() != 0.0 {
-            // human.c prints %.1f style below 10
-            return format!("{:.1}", val);
+    let ceiling = true; // inexact_style == human_ceiling
+    let autoscale = opts & H_AUTOSCALE != 0;
+    let base: u128 = if opts & H_BASE_1024 != 0 { 1024 } else { 1000 };
+    let si = opts & H_SI != 0;
+    // human_suppress_point_zero / human_group_digits / human_B /
+    // human_space_before_unit are never set by ls.
+
+    // Integer-arithmetic path (gnulib use_integer_arithmetic).
+    // Returns (amt, tenths, rounding, exponent) or None → float path.
+    let mut ip: Option<(u128, i64, i64, i64)> = None;
+    if to <= from {
+        if from % to == 0 {
+            let mult = from / to;
+            if let Some(amt) = n.checked_mul(mult) {
+                ip = Some((amt as u128, 0, 0, -1));
+            }
         }
-        return format!("{}", val.round() as u64);
+    } else if from != 0 && to % from == 0 {
+        let divisor = to / from;
+        let r10 = (n % divisor) as u128 * 10;
+        let r2 = (r10 % divisor as u128) * 2;
+        let d = divisor as u128;
+        ip = Some((
+            (n / divisor) as u128,
+            (r10 / d) as i64,
+            if r2 < d {
+                i64::from(0 < r2)
+            } else {
+                2 + i64::from(d < r2 + 1 - 1) // 2 + (divisor < r2)
+            },
+            -1,
+        ));
     }
-    if val < 10.0 {
-        format!("{:.1}{}", val, suffixes[idx])
+
+    if let Some((mut amt, mut tenths, mut rounding, mut exponent)) = ip {
+        let mut frac_digit: Option<u8> = None;
+        if autoscale {
+            exponent = 0;
+            if base <= amt {
+                loop {
+                    let r10 = (amt % base) * 10 + tenths as u128;
+                    let r2 = (r10 % base) * 2 + (rounding as u128 >> 1);
+                    amt /= base;
+                    tenths = (r10 / base) as i64;
+                    rounding = if r2 < base {
+                        i64::from(r2 + rounding as u128 != 0)
+                    } else {
+                        2 + i64::from(base < r2 + rounding as u128)
+                    };
+                    exponent += 1;
+                    if !(base <= amt && exponent < EXP_MAX) {
+                        break;
+                    }
+                }
+                if amt < 10 {
+                    // ceiling: bump tenths on any remainder
+                    if ceiling && 0 < rounding {
+                        tenths += 1;
+                        rounding = 0;
+                        if tenths == 10 {
+                            amt += 1;
+                            tenths = 0;
+                        }
+                    }
+                    // human_suppress_point_zero is never set by ls, so the
+                    // decimal is always emitted when amt < 10 ("3.0M").
+                    if amt < 10 {
+                        frac_digit = Some(b'0' + tenths as u8);
+                        tenths = 0;
+                        rounding = 0;
+                    }
+                }
+            }
+        }
+        // final rounding (nearest never applies; ceiling bumps on remainder)
+        if ceiling && 0 < tenths + rounding {
+            amt += 1;
+            if autoscale && amt == base && exponent < EXP_MAX {
+                exponent += 1;
+                frac_digit = Some(b'0');
+                amt = 1;
+            }
+        }
+        let mut s = amt.to_string();
+        if let Some(d) = frac_digit {
+            s.push('.');
+            s.push(d as char);
+        }
+        if si {
+            let mut exponent = exponent;
+            if exponent < 0 {
+                // gnulib: derive the suffix exponent from to_block_size.
+                exponent = 0;
+                let mut power: u128 = 1;
+                while power < to as u128 {
+                    exponent += 1;
+                    if exponent == EXP_MAX {
+                        break;
+                    }
+                    power *= base;
+                }
+            }
+            if exponent > 0 {
+                // 'k' for kilo when !base_1024 && exponent == 1
+                let c = if opts & H_BASE_1024 == 0 && exponent == 1 {
+                    'k'
+                } else {
+                    power_letter(exponent)
+                };
+                s.push(c);
+            }
+        }
+        return s;
+    }
+
+    // Floating-point fallback (rare: to/from not integer-divisible).
+    let damt = n as f64 * (from as f64 / to as f64);
+    if !autoscale {
+        let v = adjust_value(ceiling, damt);
+        return format!("{:.0}", v);
+    }
+    let basef = base as f64;
+    let mut e = 1.0f64;
+    let mut exponent = 0i64;
+    while e * basef <= damt && exponent < EXP_MAX {
+        e *= basef;
+        exponent += 1;
+    }
+    let d = damt / e;
+    let adj = adjust_value(ceiling, d);
+    let mut buf = format!("{:.1}", adj);
+    let nonint = 2usize; // decimal_pointlen(1) + 1
+    if 1 + nonint + usize::from(opts & H_BASE_1024 == 0) < buf.len() {
+        let v2 = adjust_value(ceiling, d * 10.0) / 10.0;
+        buf = format!("{:.0}", v2);
+    }
+    if si {
+        let mut exponent = exponent;
+        if exponent < 0 {
+            exponent = 0;
+            let mut power: u128 = 1;
+            while power < to as u128 {
+                exponent += 1;
+                if exponent == EXP_MAX {
+                    break;
+                }
+                power *= base;
+            }
+        }
+        if exponent > 0 {
+            let c = if opts & H_BASE_1024 == 0 && exponent == 1 {
+                'k'
+            } else {
+                power_letter(exponent)
+            };
+            buf.push(c);
+        }
+    }
+    buf
+}
+
+fn power_letter(exponent: i64) -> char {
+    const LETTERS: &[char] = &['\0', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y', 'R', 'Q'];
+    LETTERS[exponent as usize]
+}
+
+/// gnulib adjust_value for human_ceiling: smallest integer >= value.
+fn adjust_value(ceiling: bool, value: f64) -> f64 {
+    if ceiling && value < u64::MAX as f64 {
+        value.ceil()
     } else {
-        format!("{}{}", val.round() as u64, suffixes[idx])
+        value
     }
 }
 
@@ -1443,11 +1580,6 @@ fn size_str(e: &Entry, opts: &LsOptions) -> String {
     } else {
         e.size as u64
     };
-    if opts.file_human_opts & H_AUTOSCALE == 0 && opts.file_block_size > 1 {
-        // GNU rounds file sizes up to whole output blocks
-        let v = size.div_ceil(opts.file_block_size);
-        return v.to_string();
-    }
     human_readable(size, opts.file_human_opts, 1, opts.file_block_size)
 }
 
@@ -1834,7 +1966,9 @@ fn mode_string(e: &Entry) -> String {
 
 // ---------------------------------------------------------------- long line
 
-fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> String {
+/// Returns the line plus the byte range of the quoted file name within it
+/// (used by --dired to emit //DIRED// offset pairs).
+fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> (String, (usize, usize)) {
     let mut s = String::new();
     if opts.inode {
         let v = if e.stat_ok {
@@ -1846,9 +1980,6 @@ fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> String {
     }
     if opts.blocks {
         s.push_str(&format!("{:>w$} ", blk_str(e, opts), w = w.blk));
-    }
-    if opts.context {
-        s.push_str("? ");
     }
     s.push_str(&mode_string(e));
     s.push(' ');
@@ -1890,6 +2021,10 @@ fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> String {
         }
         s.push(' ');
     }
+    // GNU prints the security context after owner/group/author, before size.
+    if opts.context {
+        s.push_str("? ");
+    }
     // size
     if e.stat_ok && (e.mode & 0o170000 == 0o020000 || e.mode & 0o170000 == 0o060000) {
         let maj = e.rdev_major.to_string();
@@ -1923,15 +2058,26 @@ fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> String {
     s.push(' ');
     // long format: name printed without classify indicator; the indicator
     // belongs on the symlink target (or is omitted for broken links)
-    let name_only = {
+    let name_start = s.len();
+    let (name_only, name_rng) = {
         let extra: &[u8] = &[];
         let (t, _) = quote_name(&e.name, opts.quote, opts.hide_control, extra);
-        if ctx.color_on {
+        let quoted_len = t.len();
+        let painted = if ctx.color_on {
             let code = ctx.colors.code_for(e);
             paint(code.as_deref(), &t, ctx)
         } else {
             t
-        }
+        };
+        // GNU records the quoted-name span only: color escapes wrap around
+        // it, so locate `t` inside the painted text.
+        let suffix = if painted.len() > quoted_len && painted.ends_with("\x1b[0m") {
+            4
+        } else {
+            0
+        };
+        let inner = painted.len() - quoted_len - suffix;
+        (painted, (name_start + inner, quoted_len))
     };
     s.push_str(&name_only);
     if e.is_symlink() {
@@ -1951,7 +2097,8 @@ fn long_line(e: &Entry, opts: &LsOptions, ctx: &Ctx, w: &Widths) -> String {
             s.push(c);
         }
     }
-    s
+    let (ns, nlen) = name_rng;
+    (s, (ns, ns + nlen))
 }
 
 // ---------------------------------------------------------------- columns
@@ -2174,18 +2321,26 @@ fn emit_entries(
     w: &Widths,
     line_length: usize,
     tabsize: usize,
-) -> String {
+    dired: bool,
+) -> (String, Vec<(usize, usize)>) {
     let eol = if opts.eol_nul { '\0' } else { '\n' };
     if entries.is_empty() {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     if format == Format::Long {
         let mut out = String::new();
+        let mut rec = Vec::with_capacity(entries.len());
         for e in entries {
-            out.push_str(&long_line(e, opts, ctx, w));
+            if dired {
+                out.push_str("  ");
+            }
+            let base = out.len();
+            let (line, (ns, ne)) = long_line(e, opts, ctx, w);
+            out.push_str(&line);
+            rec.push((base + ns, base + ne));
             out.push(eol);
         }
-        return out;
+        return (out, rec);
     }
     match format {
         Format::One => {
@@ -2195,7 +2350,7 @@ fn emit_entries(
                 out.push_str(&t);
                 out.push(eol);
             }
-            out
+            (out, Vec::new())
         }
         Format::Commas => {
             // print_with_separator(',')
@@ -2220,18 +2375,39 @@ fn emit_entries(
                 pos += len;
             }
             out.push(eol);
-            out
+            (out, Vec::new())
         }
-        Format::Vertical | Format::Across => emit_columns(
-            entries,
-            opts,
-            ctx,
-            w,
-            format == Format::Vertical,
-            line_length,
-            tabsize,
-            eol,
-        ),
+        Format::Vertical | Format::Across => {
+            if line_length == 0 {
+                // GNU: -w 0 / huge width means "infinity" — print_with_separator
+                // joins every entry with two spaces on a single line.
+                let mut out = String::new();
+                for (i, e) in entries.iter().enumerate() {
+                    if i != 0 {
+                        out.push(' ');
+                        out.push(' ');
+                    }
+                    let (t, _) = print_frills(e, opts, ctx, w);
+                    out.push_str(&t);
+                }
+                out.push(eol);
+                (out, Vec::new())
+            } else {
+                (
+                    emit_columns(
+                        entries,
+                        opts,
+                        ctx,
+                        w,
+                        format == Format::Vertical,
+                        line_length,
+                        tabsize,
+                        eol,
+                    ),
+                    Vec::new(),
+                )
+            }
+        }
         Format::Auto | Format::Long => unreachable!(),
     }
 }
@@ -2295,6 +2471,12 @@ struct Engine<'a> {
     first_dir_printed: bool,
     print_dir_name: bool,
     seen_any_dir: bool,
+    /// --dired active (only meaningful with long format; GNU masks it).
+    dired: bool,
+    /// //DIRED// byte-offset pairs for entry names.
+    dired_names: Vec<(usize, usize)>,
+    /// //SUBDIRED// byte-offset pairs for directory header names.
+    dired_subdirs: Vec<(usize, usize)>,
 }
 
 impl<'a> Engine<'a> {
@@ -2372,7 +2554,8 @@ impl<'a> Engine<'a> {
 
     fn print_entries(&mut self, entries: &[Entry]) {
         let w = compute_widths(entries, self.opts, &self.ctx);
-        self.out.push_str(&emit_entries(
+        let base = self.out.len();
+        let (s, rec) = emit_entries(
             entries,
             self.opts,
             &self.ctx,
@@ -2380,7 +2563,13 @@ impl<'a> Engine<'a> {
             &w,
             self.line_length,
             self.tabsize,
-        ));
+            self.dired,
+        );
+        if self.dired {
+            self.dired_names
+                .extend(rec.into_iter().map(|(a, b)| (base + a, base + b)));
+        }
+        self.out.push_str(&s);
     }
 
     fn total_line(&self, entries: &[Entry]) -> String {
@@ -2510,7 +2699,14 @@ impl<'a> Engine<'a> {
             if self.seen_any_dir {
                 self.out.push('\n');
             }
+            if self.dired {
+                self.out.push_str("  ");
+            }
+            let hstart = self.out.len();
             self.out.push_str(&display);
+            if self.dired {
+                self.dired_subdirs.push((hstart, self.out.len()));
+            }
             self.out.push(':');
             self.out.push(self.eol());
         } else if self.seen_any_dir {
@@ -2519,6 +2715,9 @@ impl<'a> Engine<'a> {
         self.seen_any_dir = true;
         self.first_dir_printed = true;
         if self.format == Format::Long || self.opts.blocks {
+            if self.dired {
+                self.out.push_str("  ");
+            }
             self.out.push_str(&self.total_line(&entries));
             self.out.push(self.eol());
         }
@@ -2560,63 +2759,194 @@ fn need_arg_short(args: &[String], i: &mut usize, c: char) -> Result<String, Str
     }
 }
 
-fn human_options(s: &str) -> Option<(u32, u64)> {
-    // mirrors gnulib human_options: returns opts + block_size
-    // supports: 'b' (512), 'kB'(1000), 'K'(1024), 'kB'..., 'M','G',...,
-    // 'KiB','MiB','KB','MB', plain digits = bytes? Actually digits = that many bytes? No:
-    // human_options("1024") → block_size=1? GNU: plain number = bytes per... it's "human readable" arg
-    // like --block-size=1K. Plain number N means N bytes? No — it means the block size is N
-    // in the given unit system. Simplify: digits → value as block size directly.
-    let t = s.trim();
-    if t.is_empty() {
-        return Some((0, 0));
+/// gnulib human_options/humblock: parse a --block-size / BLOCK_SIZE spec.
+/// Returns (human_opts, block_size) or None on any parse error.
+fn human_options(spec: &str) -> Option<(u32, u64)> {
+    let mut opts = 0u32;
+    let mut s = spec;
+    if let Some(r) = s.strip_prefix('\'') {
+        opts |= H_GROUP_DIGITS;
+        s = r;
     }
-    // keyword forms
-    match t {
-        "human-readable" => return Some((H_AUTOSCALE | H_SI | H_BASE_1024, 1)),
-        "si" => return Some((H_AUTOSCALE | H_SI, 1)),
-        _ => {}
+    // ARGMATCH {"human-readable", "si"} — unique-prefix matching.
+    const TABLE: [(&str, u32); 2] = [
+        ("human-readable", H_AUTOSCALE | H_SI | H_BASE_1024),
+        ("si", H_AUTOSCALE | H_SI),
+    ];
+    let mut found: Option<usize> = None;
+    let mut ambiguous = false;
+    if !s.is_empty() {
+        for (i, (name, _)) in TABLE.iter().enumerate() {
+            if s == *name {
+                found = Some(i);
+                ambiguous = false;
+                break;
+            }
+            if name.starts_with(s) {
+                if found.is_some() {
+                    ambiguous = true;
+                } else {
+                    found = Some(i);
+                }
+            }
+        }
     }
-    // suffix-only forms
-    match t {
-        "b" => return Some((0, 512)),
-        "kB" => return Some((H_SI, 1000)),
-        "K" | "KiB" | "k" => return Some((0, 1024)),
-        "MB" => return Some((H_SI, 1000 * 1000)),
-        "M" | "MiB" => return Some((0, 1024 * 1024)),
-        "GB" => return Some((H_SI, 1000 * 1000 * 1000)),
-        "G" | "GiB" => return Some((0, 1024 * 1024 * 1024)),
-        "TB" => return Some((H_SI, 1000u64.pow(4))),
-        "T" | "TiB" => return Some((0, 1024u64.pow(4))),
-        _ => {}
+    let block_size: u64;
+    if let Some(i) = found {
+        if ambiguous {
+            return None;
+        }
+        opts |= TABLE[i].1;
+        block_size = 1;
+    } else {
+        let (v, ptr) = xstrtoumax_blocksize(s)?;
+        block_size = v;
+        // humblock flag detection: walk spec while non-digit up to ptr.
+        let bytes = s.as_bytes();
+        let mut j = 0usize;
+        let hit = loop {
+            let c = if j < bytes.len() { bytes[j] } else { 0 };
+            if c.is_ascii_digit() {
+                break false;
+            }
+            if j == ptr {
+                break true;
+            }
+            j += 1;
+        };
+        if hit {
+            opts |= H_SI;
+            let last = bytes[ptr - 1];
+            if last == b'B' {
+                opts |= H_B;
+            }
+            if last != b'B' || (ptr >= 2 && bytes[ptr - 2] == b'i') {
+                opts |= H_BASE_1024;
+            }
+        }
     }
-    // numeric prefix + optional suffix
-    let digits: String = t
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    if digits.is_empty() {
+    if block_size == 0 {
+        return None; // humblock: 0 → LONGINT_INVALID
+    }
+    Some((opts, block_size))
+}
+
+/// gnulib xstrtoumax with valid_suffixes "eEgGkKmMpPtTyYzZ0" (base 0).
+/// Returns (value, ptr byte offset). None on any error.
+fn xstrtoumax_blocksize(s: &str) -> Option<(u64, usize)> {
+    const VALID: &[u8] = b"eEgGkKmMpPtTyYzZ0";
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'-' {
         return None;
     }
-    let suffix = &t[digits.len()..];
-    let base: u64 = match suffix {
-        "" => 1,
-        "b" => 512,
-        "kB" | "KB" => 1000,
-        "K" | "KiB" | "k" => 1024,
-        "MB" => 1000 * 1000,
-        "M" | "MiB" => 1024 * 1024,
-        "GB" => 1000 * 1000 * 1000,
-        "G" | "GiB" => 1024 * 1024 * 1024,
-        "TB" => 1000u64.pow(4),
-        "T" | "TiB" => 1024u64.pow(4),
-        "PB" => 1000u64.pow(5),
-        "P" | "PiB" => 1024u64.pow(5),
-        _ => return None,
-    };
-    let n: f64 = digits.parse().ok()?;
-    let size = (n * base as f64) as u64;
-    Some((0, size.max(1)))
+    if i < b.len() && b[i] == b'+' {
+        i += 1;
+    }
+    let digit_start = i;
+    let mut val: u64 = 0;
+    let mut any = false;
+    // strtoumax base 0: hex / octal / decimal.
+    if i + 1 < b.len() && b[i] == b'0' && (b[i + 1] | 32) == b'x' {
+        let hs = i + 2;
+        let mut j = hs;
+        while j < b.len() && b[j].is_ascii_hexdigit() {
+            j += 1;
+        }
+        if j > hs {
+            for &d in &b[hs..j] {
+                val = val
+                    .checked_mul(16)?
+                    .checked_add((d as char).to_digit(16)? as u64)?;
+            }
+            i = j;
+            any = true;
+        } else {
+            // "0x" with no hex digits parses as just "0".
+            i = digit_start + 1;
+            val = 0;
+            any = true;
+        }
+    } else if i < b.len() && b[i] == b'0' {
+        let mut j = i;
+        while j < b.len() && (b'0'..=b'7').contains(&b[j]) {
+            j += 1;
+        }
+        if j > i {
+            for &d in &b[i..j] {
+                val = val.checked_mul(8)?.checked_add((d - b'0') as u64)?;
+            }
+            i = j;
+        } else {
+            i += 1;
+            val = 0;
+        }
+        any = true;
+    } else {
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > i {
+            for &d in &b[i..j] {
+                val = val.checked_mul(10)?.checked_add((d - b'0') as u64)?;
+            }
+            i = j;
+            any = true;
+        }
+    }
+    if !any {
+        // No digits: a valid suffix implies the number is 1.
+        if i < b.len() && VALID.contains(&b[i]) {
+            val = 1;
+        } else {
+            return None;
+        }
+    }
+    // Overflow during digit parse → LONGINT_OVERFLOW (still an error here).
+    // (checked_* returned None above on overflow — treat as invalid.)
+
+    if i < b.len() {
+        let c = b[i];
+        if !VALID.contains(&c) {
+            return None; // LONGINT_INVALID_SUFFIX_CHAR
+        }
+        // Power letters get optional second suffix (iB / B / D) since
+        // valid_suffixes contains '0'.
+        const POWER: &[u8] = b"EGgkKMmPtTYZ";
+        let mut suffixes = 1usize;
+        let mut base: u64 = 1024;
+        if POWER.contains(&c) {
+            if i + 2 < b.len() && b[i + 1] == b'i' && b[i + 2] == b'B' {
+                suffixes += 2;
+            } else if i + 1 < b.len() && (b[i + 1] == b'B' || b[i + 1] == b'D') {
+                base = 1000;
+                suffixes += 1;
+            }
+        }
+        let power: u32 = match c {
+            b'E' => 6,
+            b'G' | b'g' => 3,
+            b'k' | b'K' => 1,
+            b'M' | b'm' => 2,
+            b'P' => 5,
+            b'T' | b't' => 4,
+            b'Y' => 8,
+            b'Z' => 7,
+            _ => return None, // 'e','p','y','z','0' → INVALID_SUFFIX_CHAR
+        };
+        for _ in 0..power {
+            val = val.checked_mul(base)?;
+        }
+        i += suffixes;
+        if i < b.len() {
+            return None; // trailing garbage → INVALID_SUFFIX_CHAR
+        }
+    }
+    Some((val, i))
 }
 
 /// Parse args. Returns (options, operands). mode set by caller via set_mode.
@@ -2630,12 +2960,13 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
         ..Default::default()
     };
     if mode == LsMode::Dir {
+        // GNU dir prepends "-C -b": the default format is a fallback,
+        // so explicit user format flags (-1/-x/-l/...) still win.
         o.format = Format::Vertical;
-        o.format_explicit = true;
         o.quote = QuoteStyle::Escape;
     } else if mode == LsMode::Vdir {
+        // GNU vdir prepends "-l -b" likewise.
         o.format = Format::Long;
-        o.format_explicit = true;
         o.long = true;
         o.quote = QuoteStyle::Escape;
     }
@@ -2683,10 +3014,28 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 }
                 "directory" => o.directory = true,
                 "dired" => o.dired = true,
+                "context" => o.context = true,
+                "zero" => {
+                    // GNU ZERO_OPTION: NUL line endings, no control-char
+                    // hiding, one-per-line unless already long, no color,
+                    // literal quoting.
+                    o.eol_nul = true;
+                    o.hide_control = false;
+                    if !(o.format_explicit && o.format == Format::Long) {
+                        o.format = Format::One;
+                        o.format_explicit = true;
+                    }
+                    o.color = ColorMode::Never;
+                    o.quote = QuoteStyle::Literal;
+                    o.quote_set = true;
+                }
                 "recursive" => o.recursive = true,
                 "numeric-uid-gid" => {
+                    // GNU: --numeric-uid-gid is identical to -n.
                     o.numeric = true;
                     o.long = true;
+                    o.format = Format::Long;
+                    o.format_explicit = true;
                 }
                 "inode" => o.inode = true,
                 "size" => o.blocks = true,
@@ -2834,7 +3183,6 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 }
                 "dereference-command-line" => o.dereference = Deref::Args,
                 "dereference-command-line-symlink-to-dir" => o.dereference = Deref::ArgsToDir,
-                "context" => o.context = true,
                 _ => return Err(format!("unrecognized option '--{}'", name)),
             }
             i += 1;
@@ -2871,10 +3219,12 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                 'c' => o.time_field = TimeField::Change,
                 'd' => o.directory = true,
                 'f' => {
+                    // GNU: -f is -aU -1 --color=none --hyperlink=none while
+                    // disabling -s; if format_opt == long_format it is reset
+                    // to -1 (mode default), not to one-per-line.
                     o.unsorted_f = true;
                     o.sort = Some(SortKey::None);
-                    if o.format == Format::Long {
-                        o.format = Format::Auto;
+                    if o.format_explicit && o.format == Format::Long {
                         o.format_explicit = false;
                     }
                     o.color = ColorMode::Never;
@@ -2964,7 +3314,8 @@ pub fn parse_args_mode(mode: LsMode, args: &[String]) -> Result<(LsOptions, Vec<
                     o.format_explicit = true;
                 }
                 '1' => {
-                    if o.format != Format::Long {
+                    // GNU: -1 has no effect after -l (format_opt == long).
+                    if !(o.format_explicit && o.format == Format::Long) {
                         o.format = Format::One;
                         o.format_explicit = true;
                     }
@@ -2991,16 +3342,15 @@ fn is_terminal() -> bool {
     std::io::stdout().is_terminal()
 }
 
-/// Resolve format: explicit or mode/tty default.
+/// Resolve format: explicit user option or the ls_mode default.
+/// Mirrors GNU ls.c `format = format_opt >= 0 ? format_opt : <mode default>`.
 fn resolve_format(opts: &LsOptions, is_tty: bool) -> Format {
     if opts.format_explicit {
         return opts.format;
     }
     match opts.mode {
         LsMode::Ls => {
-            if opts.long {
-                Format::Long
-            } else if is_tty {
+            if is_tty {
                 Format::Vertical
             } else {
                 Format::One
@@ -3064,6 +3414,9 @@ pub fn run_mode(
     // (opts.hide_control already set by flags; default false ≈ non-tty)
 
     let format = resolve_format(&opts, is_tty);
+    // GNU prints long-format fields iff format == long_format; there is no
+    // separate "long" flag. Normalize so field-width/emit paths agree.
+    opts.long = format == Format::Long;
     let sort = effective_sort(&opts, format);
 
     // block size resolution
@@ -3164,6 +3517,10 @@ pub fn run_mode(
         prog: prog.to_string(),
     };
 
+    // GNU: --dired is meaningful only with --format=long and sans
+    // --hyperlink; otherwise it is silently ignored.
+    let dired = opts.dired && format == Format::Long;
+
     let mut eng = Engine {
         opts: &opts,
         ctx,
@@ -3180,6 +3537,9 @@ pub fn run_mode(
         first_dir_printed: false,
         print_dir_name: true,
         seen_any_dir: false,
+        dired,
+        dired_names: Vec::new(),
+        dired_subdirs: Vec::new(),
     };
 
     // operands
@@ -3297,7 +3657,43 @@ pub fn run_mode(
         eng.print_dir(&p);
     }
 
+    if eng.dired {
+        dired_dump(&mut eng.out, "//DIRED//", &eng.dired_names);
+        dired_dump(&mut eng.out, "//SUBDIRED//", &eng.dired_subdirs);
+        eng.out.push_str(&format!(
+            "//DIRED-OPTIONS// --quoting-style={}\n",
+            quote_style_name(opts.quote)
+        ));
+    }
+
     (eng.out, eng.err, eng.status)
+}
+
+/// Emit a //DIRED// or //SUBDIRED// line: prefix followed by flattened
+/// ` start end` pairs, only when at least one pair was recorded.
+fn dired_dump(out: &mut String, prefix: &str, pairs: &[(usize, usize)]) {
+    if pairs.is_empty() {
+        return;
+    }
+    out.push_str(prefix);
+    for &(a, b) in pairs {
+        out.push_str(&format!(" {} {}", a, b));
+    }
+    out.push('\n');
+}
+
+fn quote_style_name(q: QuoteStyle) -> &'static str {
+    match q {
+        QuoteStyle::Literal => "literal",
+        QuoteStyle::Escape => "escape",
+        QuoteStyle::C => "c",
+        QuoteStyle::CMaybe => "c-maybe",
+        QuoteStyle::ShellEscape => "shell-escape",
+        QuoteStyle::Shell => "shell",
+        QuoteStyle::ShellAlways => "shell-always",
+        QuoteStyle::ShellEscapeAlways => "shell-escape-always",
+        QuoteStyle::Locale => "locale",
+    }
 }
 
 fn stat_err(p: &Path) -> String {
