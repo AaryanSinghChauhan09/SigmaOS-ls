@@ -1,6 +1,6 @@
 ---
 name: sigmaos-ls-maintenance
-description: Maintain SigmaOS-ls (system): ls(1)/dir(1)/vdir(1)-compatible directory listing
+description: "Maintain SigmaOS-ls (system): ls(1)/dir(1)/vdir(1)-compatible directory listing"
 ---
 
 # SigmaOS-ls Maintenance & Parity Skill
