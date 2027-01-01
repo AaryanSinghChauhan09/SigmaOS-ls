@@ -89,7 +89,7 @@ Section: utils
 Priority: optional
 Depends: libc6
 Description: ls(1)/dir(1)/vdir(1)-compatible directory listing
- ls(1)/dir(1)/vdir(1)-compatible directory listing
+ SigmaOS component: ls(1)/dir(1)/vdir(1)-compatible directory listing
 CTL
 
 PKG_DESC="$(sed -n 's/^Description: //p' "${STAGE}/DEBIAN/control" | head -1)"
