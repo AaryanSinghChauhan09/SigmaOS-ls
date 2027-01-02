@@ -1,6 +1,7 @@
 ## SigmaOS-ls
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-ls — Development Plan
 - [ls_Wiki](ls_Wiki.md) — SigmaOS-ls Component Wiki
 
 ## Fleet
