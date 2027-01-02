@@ -1,73 +1,106 @@
 # SigmaOS-ls
 
-`SigmaOS-ls` is a byte-faithful Rust port of the `ls(1)` directory
-listing component: it lists file and directory contents with the same
-formats, sorting, quoting, coloring, and diagnostics as the reference
-implementation it is modeled on. `dir(1)` and `vdir(1)` are thin
-variants built on the same engine.
+ls(1)/dir(1)/vdir(1)-compatible directory listing
 
-## What it does
+**Status:** Implemented · stability `stable` · rust · GPL-3.0-or-later
 
-`ls [OPTION]... [FILE]...` writes a sorted (or directory-order) listing
-to standard output.
+## Component Contract
 
-Supported surface:
+- **Provides:** `ls`
+- **Depends on:** none declared
+- **Test evidence:** `cargo test`
+- **Next milestone:** Maintained
 
-- **Formats** — one-per-line, multi-column (`-C`), across (`-x`),
-  comma-separated (`-m`), long (`-l`/`-g`/`-o`/`-n`/`--author`), with
-  `-1` suppression rules and `-w`/`COLUMNS`/winsize width resolution
-  (`-w 0` = unbounded separator layout).
-- **Sorting** — name (locale collation approximation for en_IN-style
-  UTF-8 locales, byte order under C/POSIX), time, size, extension,
-  version (`filevercmp`), width; `-r` reverse, `-f`/`-U` directory
-  order, `-S`/`-t`/`-X`/`-v` shortcuts, `--sort=` argmatch with
-  unique-prefix and synonym rules.
-- **Long format** — mode string, links count, owner/group (or
-  `--numeric-uid-gid`), size (`-h`/`--si`/`--block-size` via a faithful
-  gnulib `human_readable` port incl. `H_B` suffixes), month/day/time or
-  year, name, symlink arrows; `-T`/TABSIZE tab stops, `-Z`/`--context`
-  SELinux column, `-D`/`--dired` `//DIRED//` offsets, `--full-time` and
-  `--time-style` (`full-iso`/`long-iso`/`iso`/`locale`/`+FORMAT`,
-  `posix-` prefix rules, TIME_STYLE env).
-- **Quoting** — all ten `--quoting-style` values (literal, shell,
-  shell-always, shell-escape, shell-escape-always, c, c-maybe, escape,
-  locale, clocale), `-b`/`-N`/`-Q` shortcuts, QUOTING_STYLE env with
-  invalid-value warning, control-char hiding (`-q`, `--zero`).
-- **Classification/color** — `-F`/`-p`/`--indicator-style`,
-  `--classify[=WHEN]`/`--color[=WHEN]`/`--hyperlink[=WHEN]` with
-  always/yes/force, never/no/none, auto/tty/if-tty argmatch tables.
-- **Dereference** — `-H`/`-L`/`--dereference*` modes with GNU's
-  DEREF_UNDEFINED resolution; failed `-L` stats degrade to `l???`
-  entries (error only in long format or for operands).
-- **Filtering** — `-a`/`-A`/`-d`/`--hide`/`--ignore`/`-I`/`--hide-control-chars`,
-  `-B`/`--ignore-backups`, `-R` recursion with loop detection,
-  `--group-directories-first`.
-- **Env** — LS_BLOCK_SIZE/BLOCK_SIZE (file-vs-total split),
-  POSIXLY_CORRECT default block size, COLUMNS/TABSIZE warnings,
-  TIME_STYLE, QUOTING_STYLE.
-- **Diagnostics** — getopt_long emulation (prefix matching,
-  ambiguity, `---` handling, optional args), argmatch invalid/
-  ambiguous + `Valid arguments are:` lists, GNU exit codes
-  (argmatch=1, usage/xstrtol=2), `Try '… --help'` rules, argv[0]
-  verbatim program name.
+## Overview
 
-## Fidelity contract
+- **Description:** ls(1)/dir(1)/vdir(1)-compatible directory listing
+- **Language:** rust · **Maturity:** Implemented
+- **Implementation:** Rust crate — 2 source file(s), ~4879 non-empty LOC
+- **Tests:** `tests/` present
+- **Provides:** `ls`
 
-Observable behavior is verified byte-identical against GNU `ls`/`dir`/
-`vdir` 9.4 across the option matrix, quoting corpus, collation edge
-cases, block-size/human-readable outputs, env-var interactions, dired
-offsets, and error paths.
+## CLI
 
-## Build & test
+```
+List information about the FILEs (the current directory by default).
+Sort entries alphabetically if none of -cftuvSUX nor --sort is specified.
+
+Mandatory arguments to long options are mandatory for short options too.
+  -a, --all                  do not ignore entries starting with .
+  -A, --almost-all           do not list implied . and ..
+      --author               with -l, print the author of each file
+  -b, --escape               print C-style escapes for nongraphic characters
+      --block-size=SIZE      with -l, scale sizes by SIZE when printing them;
+                             e.g., '--block-size=M'; see SIZE format below
+
+  -B, --ignore-backups       do not list implied entries ending with ~
+  -c                         with -lt: sort by, and show, ctime (time of last
+                             change of file status information);
+                             with -l: show ctime and sort by name;
+                             otherwise: sort by ctime, newest first
+
+  -C                         list entries by columns
+      --color[=WHEN]         color the output WHEN; more info below
+  -d, --directory            list directories themselves, not their contents
+  -D, --dired                generate output designed for Emacs' dired mode
+  -f                         list all entries in directory order
+  -F, --classify[=WHEN]      append indicator (one of */=>@|) to entries WHEN
+      --file-type            likewise, except do not append '*'
+      --format=WORD          across -x, commas -m, horizontal -x, long -l,
+                             single-column -1, verbose -l, vertical -C
+
+      --full-time            like -l --time-style=full-iso
+  -g                         like -l, but do not list owner
+      --group-directories-first
+```
+
+## Test evidence
+
+cargo test
+
+## Quick start
+
+```sh
+cargo build --release
+cargo run --release -- --help
+# or install: cargo install --path .
+```
+
+## What's next
+
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
+## Build & Test
 
 ```sh
 cargo build
 cargo test
-cargo clippy --all-targets -- -D warnings
+cargo clippy -- -D warnings
 cargo fmt --check
 ```
 
+## Agent notes
+
+_Generated by `SigmaOS-meta/scripts/generate_readme.py`. Content is derived from `COMPONENT.toml`, the fleet
+registry, and live repo state — regenerate with
+`SigmaOS-meta/scripts/generate_readme.py --only SigmaOS-ls`
+rather than hand-editing._
+
+- `COMPONENT.toml` — component contract (provides/depends_on/maturity)
+- `AGENTS.md` — mandatory engineering rules for this repo
+- `STATUS.md` / `AI-AGENT-STATUS.md` — generated status snapshots
+- GitHub Wiki — full documentation (docs/ is staging only)
+
 ## See Also
 
-- [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS) — fleet
-  connector and registry
+- [SigmaOS](https://github.com/AaryanSinghChauhan09/SigmaOS) — fleet connector & registry
+- [SigmaOS-meta](https://github.com/AaryanSinghChauhan09/SigmaOS-meta) — fleet status & agent guide
+- [SigmaOS-ISO](https://github.com/AaryanSinghChauhan09/SigmaOS-ISO) — bootable images + installers
+
+## Links
+
+- [Repository](https://github.com/AaryanSinghChauhan09/SigmaOS-ls)
+- [README](../README.md) · [AGENTS](../AGENTS.md) · [COMPONENT.toml](../COMPONENT.toml)
+- [SigmaOS Fleet Registry](https://github.com/AaryanSinghChauhan09/SigmaOS)
+- [SigmaOS Documentation](https://github.com/AaryanSinghChauhan09/SigmaOS/wiki)
